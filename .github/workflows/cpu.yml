@@ -1,0 +1,51 @@
+name: CPU CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: pytest + package (py${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m pip install -e ".[dev]"
+
+      - name: Run unit tests
+        run: pytest -q
+
+      - name: Build sdist and wheel + twine check
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Clean-venv wheel post-install check
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv clean_env
+          clean_env/bin/python -m pip install --upgrade pip
+          clean_env/bin/python -m pip install "${GITHUB_WORKSPACE}"/dist/*.whl
+          clean_env/bin/python - <<'PY'
+          import pqx_metal
+          from pqx_metal import CANONICAL_BOOK_1021_SHA256
+          from pqx_metal.reference import utq1_codeword_book_sha256
+          assert utq1_codeword_book_sha256() == CANONICAL_BOOK_1021_SHA256
+          print("pqx-metal wheel verified:", pqx_metal.__file__)
+          PY

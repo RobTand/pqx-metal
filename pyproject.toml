@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pqx-metal"
+version = "0.1.0"
+description = "Native Apple Silicon Metal and MLX backend for PQX v1.0 UTQ1 cubic trellis quantization"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "PrismaQuant Contributors" },
+]
+keywords = ["quantization", "trellis", "utq1", "pqx", "metal", "mlx", "apple-silicon", "llm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.33.0", "safetensors>=0.4", "zstandard>=0.21", "tokenizers>=0.19"]
+mps = ["torch>=2.3", "safetensors>=0.4", "zstandard>=0.21"]
+dev = ["pytest>=7.0", "safetensors>=0.4", "zstandard>=0.21"]
+
+[project.urls]
+Homepage = "https://prismaquant.com"
+Repository = "https://github.com/RobTand/pqx-metal"
+Issues = "https://github.com/RobTand/pqx-metal/issues"
+
+[tool.setuptools.packages.find]
+include = ["pqx_metal*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

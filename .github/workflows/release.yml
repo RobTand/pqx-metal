@@ -1,0 +1,192 @@
+# pqx-metal release: build, verify, publish to PyPI via OIDC, attach to a GitHub Release.
+#
+# TRIGGER: tag pushes matching `v*` ONLY. There is deliberately no
+# `push: branches:` and no `release:` trigger, so this file is safe to merge
+# before the PyPI project exists — merging it, or any later commit to main,
+# can never attempt an upload.
+#
+# ROUTING: a PEP 440 pre-release tag (v0.1.0rc1, v0.1.0a1, ...) publishes to
+# TestPyPI (`testpypi` environment); a final version publishes to PyPI (`pypi`
+# environment).
+#
+# AUTH: Trusted Publishing (OIDC). No API token, no repository secret.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build + verify tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      environment: ${{ steps.meta.outputs.environment }}
+      repository_url: ${{ steps.meta.outputs.repository_url }}
+      project_url: ${{ steps.meta.outputs.project_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Tag commit must be on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "${GITHUB_SHA}^{commit}" "origin/main^{commit}" || {
+            echo "release tag ${GITHUB_REF_NAME} at ${GITHUB_SHA} is not on main" >&2
+            exit 1
+          }
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build and test tooling
+        run: |
+          python -m pip install --upgrade pip build twine packaging
+          python -m pip install -e ".[dev]"
+
+      - name: Run unit test suite
+        run: pytest -q
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: twine check
+        run: python -m twine check --strict dist/*
+
+      - name: Assert sdist bundles Metal sources and LICENSE
+        run: |
+          python - <<'PY'
+          import glob, tarfile
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          for suffix in ("/LICENSE", "/README.md", "/metal/utq1_kernels.metal", "/metal/pqx_metal.h", "/metal/pqx_metal_host.mm"):
+              assert any(n.endswith(suffix) for n in names), f"sdist missing {suffix}"
+          PY
+
+      - name: Tag must match the built version
+        id: meta
+        run: |
+          python - "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT" <<'PY'
+          import glob, os, sys
+          from packaging.utils import parse_wheel_filename
+          from packaging.version import Version
+
+          tag = sys.argv[1]
+          if not tag.startswith("v"):
+              sys.exit(f"tag {tag!r} must be of the form vX.Y.Z")
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              sys.exit(f"expected exactly one wheel, got {wheels}")
+          _, built, _, _ = parse_wheel_filename(os.path.basename(wheels[0]))
+          want = Version(tag[1:])
+          if want != built:
+              sys.exit(f"tag {tag} means version {want}, but the build produced "
+                       f"{built}. Bump the version in pyproject.toml, commit, "
+                       "then re-tag.")
+          pre = built.is_prerelease
+          print(f"version={built}")
+          print(f"prerelease={str(pre).lower()}")
+          print(f"environment={'testpypi' if pre else 'pypi'}")
+          print("repository_url=" + ("https://test.pypi.org/legacy/" if pre
+                                     else "https://upload.pypi.org/legacy/"))
+          print("project_url=" + ("https://test.pypi.org/p/pqx-metal" if pre
+                                  else "https://pypi.org/p/pqx-metal"))
+          print(f"{built} -> {'TestPyPI' if pre else 'PyPI'}", file=sys.stderr)
+          PY
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    name: verify wheel install outside repo
+    needs: [build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Install wheel and verify from $RUNNER_TEMP
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "${GITHUB_WORKSPACE}"/dist/*.whl
+          python - <<'PY'
+          import pqx_metal
+          from pqx_metal import CANONICAL_BOOK_1021_SHA256, UTQ1_RATES
+          from pqx_metal.reference import utq1_codeword_book_sha256, utq1_decode_cpu
+          import numpy as np
+
+          assert utq1_codeword_book_sha256() == CANONICAL_BOOK_1021_SHA256
+          assert len(UTQ1_RATES) == 12
+          tr = np.zeros((1, 1, 64), dtype=np.int16)
+          out = utq1_decode_cpu(tr, 8)
+          assert out.shape == (16, 16) and np.all(np.isfinite(out))
+          print("Verified installed wheel:", pqx_metal.__file__)
+          PY
+
+  publish:
+    name: publish to ${{ needs.build.outputs.environment }}
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    if: github.repository == 'RobTand/pqx-metal'
+    environment:
+      name: ${{ needs.build.outputs.environment }}
+      url: ${{ needs.build.outputs.project_url }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247  # v1.14.1
+        with:
+          repository-url: ${{ needs.build.outputs.repository_url }}
+          print-hash: true
+
+  github-release:
+    name: github release
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    if: github.repository == 'RobTand/pqx-metal'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--generate-notes --title "pqx-metal ${VERSION}")
+          if [ "${PRERELEASE}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${args[@]}" dist/*

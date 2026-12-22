@@ -1,0 +1,6 @@
+include LICENSE README.md run_m5_validation.sh
+recursive-include metal Makefile *.h *.mm *.metal
+recursive-include oracle_data oracle_golden.npz oracle_golden.bin
+recursive-include scripts *.py
+recursive-include tests *.py
+global-exclude __pycache__ *.py[cod] .DS_Store
