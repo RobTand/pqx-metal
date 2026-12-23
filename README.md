@@ -1,6 +1,6 @@
 # `pqx-metal`
 
-Native Apple Silicon (**M1 / M2 / M3 / M4 / M5**) Unified Memory (UMA) Metal and MLX runtime for **PQX v1.0 `utq1`** cubic trellis checkpoints across all **12 normative bitrates** (`2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 8.0` bpw).
+Native Apple Silicon (**M1 / M2 / M3 / M4 / M5**) Unified Memory (UMA) Metal and MLX runtime for **PQX v1.0 URTQ** (wire token `utq1`) unrotated cubic trellis checkpoints across all **12 normative bitrates** (`2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 8.0` bpw).
 
 ## Install
 
@@ -32,8 +32,8 @@ pip install "pqx-metal[mps]"
 # Metal 4 MPP, persistent C ABI plans, and MoE F32/H16) + microbenchmarks:
 ./run_m5_validation.sh
 
-# Run live greedy generation + tok/s & UMA GB/s on a PQX v1.0 UTQ1 checkpoint:
-./run_m5_validation.sh --model /path/to/utq1-checkpoint --max-tokens 64
+# Run live greedy generation + tok/s & UMA GB/s on a PQX v1.0 URTQ checkpoint:
+./run_m5_validation.sh --model /path/to/urtq-checkpoint --max-tokens 64
 
 # MLX-only (no Xcode / Command Line Tools required):
 ./run_m5_validation.sh --skip-xcode
@@ -45,8 +45,8 @@ pip install "pqx-metal[mps]"
 | --- | --- | --- |
 | Canonical 65,536-state codeword sweep & 12/12 rates (`2.0..8.0` bpw) | **100% PASS** | 0-bit mismatch on 65,536-state sweep and H16 epilogue edge cases; all 12/12 rates pass across MLX, MPP, and C ABI |
 | Adversarial FP32 subnormal suite (8 dense + 4 MoE, strict elementwise) | **100% PASS** | `0.00e+00` relative error across mixed-magnitude cancellation, exact `2^-149` rounding, split-K, and MoE subnormal routing |
-| `Qwen3-4B-4bit-UTQ1` decode (`M=1`, 64 tokens) | **55.88-60.02 tok/s** | Zero overhead on FP16 leaves (`subnorm_guard=False`); 2.79x vs FP16 |
-| `Qwen3-4B-4bit-UTQ1` prefill (`M=128 / 512 / 2048`, `mpp`) | **1,256.9 / 2,365.6 / 2,595.3 tok/s** | 2.41x / 4.09x / 4.68x vs `mma`; matching first-token argmax |
+| `Qwen3-4B-4bit-URTQ` decode (`M=1`, 64 tokens) | **55.88-60.02 tok/s** | Zero overhead on FP16 leaves (`subnorm_guard=False`); 2.79x vs FP16 |
+| `Qwen3-4B-4bit-URTQ` prefill (`M=128 / 512 / 2048`, `mpp`) | **1,256.9 / 2,365.6 / 2,595.3 tok/s** | 2.41x / 4.09x / 4.68x vs `mma`; matching first-token argmax |
 | Dense `4096x4096` (`4.5 bpw`, `M=2048`) & `2560x9728` (`4.0 bpw`, `M=2048`) | **23.03 / 23.34 TFLOP/s** | Metal 4 MPP + fused H16 epilogue (`0.00e+00` max diff vs `dequant_matmul`) |
 | Persistent C ABI `PqxMetalLinearPlan` / `PqxMetalMoePlan` (`zero_copy=True`) | **3.82x-7.41x** | 16 KiB aligned zero-copy UMA slabs; bit-exact vs one-shot calls |
 
