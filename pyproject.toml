@@ -23,6 +23,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 requires-python = ">=3.10"
@@ -36,7 +38,7 @@ mps = ["torch>=2.3", "safetensors>=0.4", "zstandard>=0.21"]
 dev = ["pytest>=7.0", "safetensors>=0.4", "zstandard>=0.21"]
 
 [project.urls]
-Homepage = "https://prismaquant.com"
+Homepage = "https://prismaquant.org"
 Repository = "https://github.com/RobTand/pqx-metal"
 Issues = "https://github.com/RobTand/pqx-metal/issues"
 
