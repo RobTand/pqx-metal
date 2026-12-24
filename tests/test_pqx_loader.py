@@ -220,9 +220,14 @@ def test_fail_closed_config_sidecar_parity_and_stray_shard(tmp_path: Path):
         PqxCheckpoint(dst_par)
 
     dst_stray = _make_utq1_checkpoint(tmp_path / "stray_shard")
-    (dst_stray / "ngram_embedding.safetensors").write_bytes(b"\x00" * 16)
+    (dst_stray / "extra_weights.safetensors").write_bytes(b"\x00" * 16)
     with pytest.raises(PqxValidationError, match="stray/unsupported safetensors shard"):
         PqxCheckpoint(dst_stray)
+
+    dst_bad_ple = _make_utq1_checkpoint(tmp_path / "bad_ple_sidecar")
+    (dst_bad_ple / "ngram_embedding.safetensors").write_bytes(b"\x00" * 16)
+    with pytest.raises(PqxValidationError, match="Invalid ngram_embedding.safetensors PLE sidecar"):
+        PqxCheckpoint(dst_bad_ple)
 
 
 def test_fail_closed_missing_derived_must_understand_and_bad_rotation(tmp_path: Path):
@@ -392,4 +397,49 @@ def test_fail_closed_int64_shape_overflow(tmp_path: Path):
     new_hdr = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
     st_path.write_bytes(struct.pack("<Q", len(new_hdr)) + new_hdr + payload)
     with pytest.raises(PqxValidationError, match="Byte size mismatch"):
+        PqxCheckpoint(dst)
+
+
+def test_per_leaf_activation_precision_v2_and_torch_dtypes(tmp_path: Path):
+    """PACT v2 per-leaf activation formats and torch.* dtype strings validate fail-closed."""
+    from pqx_metal.cli import inspect_checkpoint
+
+    dst = _make_utq1_checkpoint(tmp_path / "pact_a8", zst_sidecar=False)
+    cfg = json.loads((dst / "config.json").read_text(encoding="utf-8"))
+    cfg["quantization_config"]["must_understand"] = [
+        "custom_rotation",
+        "per_leaf_activation_precision_v2",
+        "utq1",
+    ]
+    (dst / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    sc = dict(cfg["quantization_config"])
+    sc["tensor_storage"] = {
+        "proj": {
+            "quant_format": "utq1",
+            "codebook": "utq1_cubic",
+            "bits_per_weight": 4,
+            "activation_format": "fp8_e4m3",
+            "rotation": {"kind": "none", "block_size": 0, "sides": "none", "scale_dtype": "fp16"},
+            "stored_tensors": {
+                "proj.su": {"dtype": "torch.float16", "shape": [64], "n_bytes": 128},
+                "proj.sv": {"dtype": "torch.float16", "shape": [64], "n_bytes": 128},
+                "proj.ext.trellis": {"dtype": "torch.int16", "shape": [4, 4, 64], "n_bytes": 2048},
+                "proj.utq1": {"dtype": "torch.int32", "shape": [], "n_bytes": 4},
+            },
+        }
+    }
+    (dst / "quantization_config.json").write_text(json.dumps(sc), encoding="utf-8")
+
+    ckpt = PqxCheckpoint(dst)
+    assert ckpt.leaves["proj"].activation_format == "fp8_e4m3"
+    info = inspect_checkpoint(dst)
+    assert info["num_utq1_leaves"] == 1
+    assert info["activation_format_histogram"] == {"fp8_e4m3": 1}
+
+    # Omitting per_leaf_activation_precision(_v2) from must_understand must fail closed.
+    cfg["quantization_config"]["must_understand"] = ["custom_rotation", "utq1"]
+    (dst / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    sc["must_understand"] = ["custom_rotation", "utq1"]
+    (dst / "quantization_config.json").write_text(json.dumps(sc), encoding="utf-8")
+    with pytest.raises(PqxValidationError, match="per_leaf_activation_precision"):
         PqxCheckpoint(dst)

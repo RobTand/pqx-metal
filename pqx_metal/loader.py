@@ -24,12 +24,19 @@ import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Set, Tuple
 
 import numpy as np
 
 from .reference import UTQ1_MAGIC, UTQ1_VALID_K2, bf16_u16_to_f32, f16_u16_to_f32
+from .ring import (
+    SIDECAR_NGRAM,
+    PleSidecarSpec,
+    PleValidationError,
+    validate_ple_sidecar_file,
+)
 
 MAX_SIDECAR_BYTES = 256 * 1024 * 1024
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
@@ -42,8 +49,27 @@ SUPPORTED_MUST_UNDERSTAND = frozenset(
         "per_expert_mixed_k",
         "split_gate_up_k",
         "pad_tensors",
+        "per_leaf_activation_precision",
+        "per_leaf_activation_precision_v2",
     }
 )
+
+ALLOWED_ACTIVATION_FORMATS = frozenset({"bf16", "fp16", "fp8_e4m3", "int8", "nvfp4", "iu4"})
+
+TORCH_TO_WIRE_DTYPE = {
+    "torch.int8": "I8",
+    "torch.uint8": "U8",
+    "torch.int16": "I16",
+    "torch.uint16": "U16",
+    "torch.int32": "I32",
+    "torch.uint32": "U32",
+    "torch.int64": "I64",
+    "torch.float16": "F16",
+    "torch.bfloat16": "BF16",
+    "torch.float32": "F32",
+    "torch.float8_e4m3fn": "F8_E4M3",
+    "torch.float8_e5m2": "F8_E5M2",
+}
 
 WIRE_DTYPE_WIDTH = {
     "I8": 1,
@@ -119,6 +145,7 @@ class LeafDescriptor:
     out_features: Optional[int]
     scale_dtype: Optional[str]  # "F16" | "BF16" | None
     tensors: Dict[str, TensorEntry]  # suffix (e.g. ".ext.trellis", ".su", ".weight") -> TensorEntry
+    activation_format: Optional[str] = None  # optional per-leaf activation format (Metal executes A16)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -342,10 +369,31 @@ class PqxCheckpoint:
         self.quant_config: Dict[str, Any] = _load_sidecar_json(self.model_dir)
 
         self._validate_top_level()
+        self._shard_fhs: Optional[Dict[Path, BinaryIO]] = None
         self.has_pad_tensors: bool = False
+        self.ple_sidecar: Optional[PleSidecarSpec] = None
         self.tensors: Dict[str, TensorEntry] = self._index_shards()
-        self.leaves: Dict[str, LeafDescriptor] = self._build_and_validate_leaves()
+        with self.open_shards():
+            self.leaves: Dict[str, LeafDescriptor] = self._build_and_validate_leaves()
         self._validate_derived_must_understand()
+
+    @contextmanager
+    def open_shards(self) -> Iterator[None]:
+        """Keep shard file handles open across batched reads to avoid per-tensor open/close overhead."""
+        if self._shard_fhs is not None:
+            yield
+            return
+        cache: Dict[Path, BinaryIO] = {}
+        self._shard_fhs = cache
+        try:
+            yield
+        finally:
+            self._shard_fhs = None
+            for fh in cache.values():
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
     def _validate_top_level(self) -> None:
         qc = self.quant_config
@@ -431,6 +479,12 @@ class PqxCheckpoint:
                 if Path(name).name != name or not name.endswith(".safetensors"):
                     raise PqxValidationError(f"Illegal shard filename in weight_map: {name!r}")
             stray = sorted(set(all_safetensors) - set(seen_names))
+            if SIDECAR_NGRAM in stray:
+                stray.remove(SIDECAR_NGRAM)
+                try:
+                    self.ple_sidecar = validate_ple_sidecar_file(self.model_dir / SIDECAR_NGRAM)
+                except PleValidationError as exc:
+                    raise PqxValidationError(f"Invalid {SIDECAR_NGRAM} PLE sidecar: {exc}") from exc
             if stray:
                 raise PqxValidationError(
                     f"Fail-closed: unreferenced/unsupported safetensors shard(s) in {self.model_dir}: {stray}"
@@ -438,6 +492,12 @@ class PqxCheckpoint:
             shard_files = [self.model_dir / name for name in seen_names]
         elif single_path.exists():
             stray = [name for name in all_safetensors if name != "model.safetensors"]
+            if SIDECAR_NGRAM in stray:
+                stray.remove(SIDECAR_NGRAM)
+                try:
+                    self.ple_sidecar = validate_ple_sidecar_file(self.model_dir / SIDECAR_NGRAM)
+                except PleValidationError as exc:
+                    raise PqxValidationError(f"Invalid {SIDECAR_NGRAM} PLE sidecar: {exc}") from exc
             if stray:
                 raise PqxValidationError(
                     f"Fail-closed: stray/unsupported safetensors shard(s) alongside model.safetensors: {stray}"
@@ -603,15 +663,41 @@ class PqxCheckpoint:
                 merged[k] = v
         return merged
 
+    def _get_shard_fh(self, shard_path: Path) -> Tuple[BinaryIO, bool]:
+        if self._shard_fhs is not None:
+            fh = self._shard_fhs.get(shard_path)
+            if fh is None:
+                fh = shard_path.open("rb")
+                self._shard_fhs[shard_path] = fh
+            return fh, False
+        return shard_path.open("rb"), True
+
     def _read_raw_bytes(self, entry: TensorEntry) -> bytes:
-        with entry.shard_path.open("rb") as f:
-            f.seek(entry.data_start)
-            data = f.read(entry.n_bytes)
+        fh, should_close = self._get_shard_fh(entry.shard_path)
+        try:
+            fh.seek(entry.data_start)
+            data = fh.read(entry.n_bytes)
+        finally:
+            if should_close:
+                fh.close()
         if len(data) != entry.n_bytes:
             raise PqxValidationError(f"Short read on tensor {entry.key!r}")
         return data
 
-    def _validate_stored_tensors(self, leaf_name: str, meta: Dict[str, Any], sfx_map: Dict[str, TensorEntry]) -> None:
+    def _read_into_buffer(self, entry: TensorEntry, dst: memoryview) -> None:
+        if dst.nbytes != entry.n_bytes:
+            raise PqxValidationError(f"Buffer size {dst.nbytes} != tensor {entry.key!r} n_bytes={entry.n_bytes}")
+        fh, should_close = self._get_shard_fh(entry.shard_path)
+        try:
+            fh.seek(entry.data_start)
+            n_read = fh.readinto(dst)
+        finally:
+            if should_close:
+                fh.close()
+        if n_read != entry.n_bytes:
+            raise PqxValidationError(f"Short read into buffer on tensor {entry.key!r}: {n_read} != {entry.n_bytes}")
+
+    def _validate_stored_tensors(self, leaf_name: str, meta: Dict[str, Any], sfx_map: Dict[str, Any]) -> None:
         if "stored_tensors" not in meta:
             return
         st = meta["stored_tensors"]
@@ -627,9 +713,11 @@ class PqxCheckpoint:
             if not isinstance(tmeta, dict):
                 raise PqxValidationError(f"Invalid stored_tensors entry {tkey!r} on {leaf_name!r}")
             pe = phys_by_key[tkey]
-            if tmeta.get("dtype") != pe.dtype:
+            raw_dt = tmeta.get("dtype")
+            norm_dt = TORCH_TO_WIRE_DTYPE.get(raw_dt, raw_dt) if isinstance(raw_dt, str) else raw_dt
+            if norm_dt != pe.dtype:
                 raise PqxValidationError(
-                    f"stored_tensors dtype mismatch on {tkey!r}: meta={tmeta.get('dtype')!r} vs physical={pe.dtype!r}"
+                    f"stored_tensors dtype mismatch on {tkey!r}: meta={raw_dt!r} vs physical={pe.dtype!r}"
                 )
             if tmeta.get("shape") != list(pe.shape):
                 raise PqxValidationError(
@@ -646,15 +734,29 @@ class PqxCheckpoint:
             leaf, sfx = _split_leaf_and_suffix(key)
             grouped.setdefault(leaf, {})[sfx] = entry
 
+        ple_prefix = self.ple_sidecar.prefix if self.ple_sidecar is not None else None
+        if ple_prefix is not None and ple_prefix in grouped:
+            raise PqxValidationError(f"PLE sidecar prefix {ple_prefix!r} collides with main-shard leaf")
+
+        known_leaves = set(grouped.keys()) | ({ple_prefix} if ple_prefix is not None else set())
         if "tensor_storage" in self.quant_config:
-            extra = set(self.quant_config["tensor_storage"].keys()) - set(grouped.keys())
+            ts = self.quant_config["tensor_storage"]
+            if not isinstance(ts, dict):
+                raise PqxValidationError("tensor_storage must be a JSON object")
+            extra = set(ts.keys()) - known_leaves
             if extra:
                 raise PqxValidationError(f"tensor_storage declares leaves absent from shards: {sorted(extra)[:5]}")
+            if ple_prefix is not None and ple_prefix in ts:
+                ple_meta = ts[ple_prefix]
+                if not isinstance(ple_meta, dict):
+                    raise PqxValidationError(f"tensor_storage[{ple_prefix!r}] must be a JSON object")
+                assert self.ple_sidecar is not None
+                self._validate_stored_tensors(ple_prefix, ple_meta, self.ple_sidecar.tensors)
         elif "leaf_overrides" in self.quant_config:
             overrides = self.quant_config["leaf_overrides"]
             if not isinstance(overrides, dict):
                 raise PqxValidationError("leaf_overrides must be a JSON object")
-            extra_ov = set(overrides.keys()) - set(grouped.keys())
+            extra_ov = set(overrides.keys()) - known_leaves
             if extra_ov:
                 raise PqxValidationError(f"leaf_overrides declares leaves absent from shards: {sorted(extra_ov)[:5]}")
 
@@ -771,6 +873,13 @@ class PqxCheckpoint:
                     if b_e.shape != (out_f,) or b_e.dtype not in ("F16", "BF16", "F32"):
                         raise PqxValidationError(f"Invalid bias on {leaf_name!r}: {b_e.dtype} {b_e.shape}")
 
+                act_fmt = meta.get("activation_format")
+                if act_fmt is not None:
+                    if not isinstance(act_fmt, str) or act_fmt not in ALLOWED_ACTIVATION_FORMATS:
+                        raise PqxValidationError(
+                            f"Unsupported activation_format={act_fmt!r} on UTQ1 leaf {leaf_name!r}"
+                        )
+
                 leaves[leaf_name] = LeafDescriptor(
                     name=leaf_name,
                     quant_format="utq1",
@@ -780,6 +889,7 @@ class PqxCheckpoint:
                     out_features=out_f,
                     scale_dtype=su_e.dtype,
                     tensors=sfx_map,
+                    activation_format=act_fmt,
                 )
             elif qfmt in ("passthrough", "fp16", "bf16"):
                 leaves[leaf_name] = LeafDescriptor(
@@ -827,6 +937,12 @@ class PqxCheckpoint:
                 required.add("split_gate_up_k")
 
         declared = set(self.quant_config.get("must_understand", []))
+        needs_act_prec = any(
+            lf.quant_format == "utq1" and lf.activation_format not in (None, "bf16", "fp16")
+            for lf in self.leaves.values()
+        )
+        if needs_act_prec and not (declared & {"per_leaf_activation_precision_v2", "per_leaf_activation_precision"}):
+            required.add("per_leaf_activation_precision_v2")
         missing = sorted(required - declared)
         if missing:
             raise PqxValidationError(
@@ -839,7 +955,8 @@ class PqxCheckpoint:
         pass_leaves = [lf for lf in self.leaves.values() if lf.quant_format != "utq1"]
         rates = sorted({lf.bits_per_weight for lf in utq_leaves if lf.bits_per_weight is not None})
         scale_dtypes = sorted({lf.scale_dtype for lf in utq_leaves if lf.scale_dtype is not None})
-        return {
+        act_formats = sorted({lf.activation_format for lf in utq_leaves if lf.activation_format is not None})
+        out: Dict[str, Any] = {
             "model_dir": str(self.model_dir),
             "model_type": self.config.get("model_type"),
             "num_leaves": len(self.leaves),
@@ -847,8 +964,18 @@ class PqxCheckpoint:
             "num_passthrough_leaves": len(pass_leaves),
             "utq1_rates_bpw": rates,
             "scale_dtypes": scale_dtypes,
+            "activation_formats": act_formats,
             "must_understand": self.quant_config.get("must_understand", []),
         }
+        if self.ple_sidecar is not None:
+            out["ple_sidecar"] = {
+                "prefix": self.ple_sidecar.prefix,
+                "k": self.ple_sidecar.k,
+                "row_dim": self.ple_sidecar.row_dim,
+                "rows": self.ple_sidecar.rows,
+                "num_heads": self.ple_sidecar.num_heads,
+            }
+        return out
 
     def load_tensor_numpy(self, key: str) -> Tuple[np.ndarray, str]:
         """Return (numpy_array, wire_dtype). For BF16, numpy_array is raw uint16 bits."""
@@ -909,3 +1036,106 @@ class PqxCheckpoint:
         sv = self.load_tensor_mlx(lf.tensors[".sv"].key)
         bias = self.load_tensor_mlx(lf.tensors[".bias"].key) if ".bias" in lf.tensors else None
         return Utq1Linear(trellis, su, sv, lf.k2, bias=bias, prefill_mode=prefill_mode)
+
+    def load_utq1_moe_mlx(
+        self,
+        experts_prefix: str,
+        num_experts: int,
+        *,
+        role_suffixes: Tuple[str, ...] = ("gate_proj", "up_proj", "down_proj"),
+        act_kind: Optional[int] = None,
+        clamp_limit: float = 0.0,
+        consumed: Optional[Set[str]] = None,
+    ):
+        """Stream all ``num_experts`` UTQ1 leaves straight into a single packed UMA ``Utq1MoE`` slab."""
+        import mlx.core as mx
+        from .mlx_backend import ACT_SILU, Utq1MoE
+
+        if num_experts <= 0:
+            raise ValueError(f"num_experts must be > 0, got {num_experts}")
+        num_roles = len(role_suffixes)
+        if num_roles not in (2, 3):
+            raise ValueError(f"role_suffixes must have 2 or 3 entries, got {role_suffixes!r}")
+
+        # Pass 1: validate metadata & compute exact flat slab offsets with zero I/O.
+        leaf_entries: List[Tuple[LeafDescriptor, TensorEntry, TensorEntry, TensorEntry]] = []
+        offsets_rows: List[List[int]] = []
+        meta_rows: List[List[int]] = []
+        tr_off = 0
+        su_off = 0
+        sv_off = 0
+        hidden_size: Optional[int] = None
+        inter_size: Optional[int] = None
+
+        for eid in range(num_experts):
+            for ridx, rname in enumerate(role_suffixes):
+                lname = f"{experts_prefix}.{eid}.{rname}"
+                if lname not in self.leaves:
+                    raise PqxValidationError(f"Missing MoE expert leaf {lname!r}")
+                lf = self.leaves[lname]
+                if lf.quant_format != "utq1" or lf.k2 is None or lf.in_features is None or lf.out_features is None:
+                    raise PqxValidationError(f"MoE expert leaf {lname!r} must be UTQ1, got {lf.quant_format!r}")
+                if ".bias" in lf.tensors:
+                    raise PqxValidationError(f"MoE expert leaf {lname!r} has unsupported bias tensor")
+                kp, np_dim = lf.in_features, lf.out_features
+                if hidden_size is None:
+                    hidden_size = kp
+                    inter_size = np_dim
+                elif ridx < num_roles - 1:
+                    if kp != hidden_size or np_dim != inter_size:
+                        raise PqxValidationError(
+                            f"Expert leaf {lname!r} shape ({kp}, {np_dim}) != ({hidden_size}, {inter_size})"
+                        )
+                else:
+                    if kp != inter_size or np_dim != hidden_size:
+                        raise PqxValidationError(
+                            f"Expert down leaf {lname!r} shape ({kp}, {np_dim}) != ({inter_size}, {hidden_size})"
+                        )
+                tr_e = lf.tensors[".ext.trellis"]
+                su_e = lf.tensors[".su"]
+                sv_e = lf.tensors[".sv"]
+                tr_u32_count = tr_e.n_bytes // 4
+                if tr_e.n_bytes % 16 != 0:
+                    raise PqxValidationError(f"UTQ1 trellis {tr_e.key!r} is not 16-byte aligned")
+                su_u16_count = su_e.n_bytes // 2
+                sv_u16_count = sv_e.n_bytes // 2
+                scale_bf16 = 1 if lf.scale_dtype == "BF16" else 0
+                offsets_rows.append([tr_off, su_off, sv_off])
+                meta_rows.append([lf.k2, scale_bf16, kp, np_dim])
+                leaf_entries.append((lf, tr_e, su_e, sv_e))
+                tr_off += tr_u32_count
+                su_off += su_u16_count
+                sv_off += sv_u16_count
+                if consumed is not None:
+                    for t_ent in lf.tensors.values():
+                        consumed.add(t_ent.key)
+
+        assert hidden_size is not None and inter_size is not None
+
+        # Pass 2: preallocate single contiguous NumPy slabs and stream directly from shard files.
+        tr_slab_np = np.empty((tr_off,), dtype="<u4")
+        su_slab_np = np.empty((su_off,), dtype="<u2")
+        sv_slab_np = np.empty((sv_off,), dtype="<u2")
+        tr_mv = memoryview(tr_slab_np).cast("B")
+        su_mv = memoryview(su_slab_np).cast("B")
+        sv_mv = memoryview(sv_slab_np).cast("B")
+
+        with self.open_shards():
+            for (lf, tr_e, su_e, sv_e), (o_tr, o_su, o_sv) in zip(leaf_entries, offsets_rows):
+                self._read_into_buffer(tr_e, tr_mv[o_tr * 4 : o_tr * 4 + tr_e.n_bytes])
+                self._read_into_buffer(su_e, su_mv[o_su * 2 : o_su * 2 + su_e.n_bytes])
+                self._read_into_buffer(sv_e, sv_mv[o_sv * 2 : o_sv * 2 + sv_e.n_bytes])
+
+        return Utq1MoE.from_packed_slabs(
+            trellis_slab=mx.array(tr_slab_np),
+            su_slab=mx.array(su_slab_np),
+            sv_slab=mx.array(sv_slab_np),
+            offsets_u64=mx.array(offsets_rows, dtype=mx.uint64).reshape(-1),
+            meta_i32=mx.array(meta_rows, dtype=mx.int32).reshape(-1),
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+            act_kind=ACT_SILU if act_kind is None else act_kind,
+            clamp_limit=clamp_limit,
+            max_k2=max(row[0] for row in meta_rows),
+        )
