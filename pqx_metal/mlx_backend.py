@@ -1502,13 +1502,103 @@ def _get_prefill_mpp_kernel(bm: int, bn: int, is_f32_out: bool):
 
 
 @lru_cache(maxsize=None)
-def _get_moe_gu_kernel():
+def _get_moe_gu_kernel(max_k2_le8: bool = False):
     _require_mlx()
+    max_chunks = 32 if max_k2_le8 else 64
+    hi_cases = "" if max_k2_le8 else """
+        case  9: utq1_mlx_moe_kloop_u16_t< 9>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 10: utq1_mlx_moe_kloop_u16_t<10>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 11: utq1_mlx_moe_kloop_u16_t<11>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 12: utq1_mlx_moe_kloop_u16_t<12>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 13: utq1_mlx_moe_kloop_u16_t<13>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 14: utq1_mlx_moe_kloop_u16_t<14>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 16: utq1_mlx_moe_kloop_u16_t<16>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+    """
     return mx.fast.metal_kernel(
-        name="utq1_mlx_moe_gemv_gu",
+        name=f"utq1_mlx_moe_gemv_gu_{'le8' if max_k2_le8 else 'all'}",
         input_names=["trellis_slab", "su_slab", "sv_slab", "offsets_u64", "meta_i32", "x", "topk_ids", "params", "clamp_f32"],
         output_names=["act"],
-        header=UTQ1_MLX_HEADER + """
+        header=UTQ1_MLX_HEADER + f"""
+union Utq1MoeGuSmem {{
+    struct {{
+        uint4 tiles[kUtqSimdGroups][{max_chunks}];
+        float q[kUtqSimdGroups][16];
+    }} stage;
+    float red[kUtqSimdGroups][kUtqGroupCols];
+}};
+
+template <bool HasHi>
+struct Utq1MoeHiChunk;
+
+template <>
+struct Utq1MoeHiChunk<false> {{
+    static inline uint4 load(device const uint4*, long, int, int) {{ return uint4(0u); }}
+    static inline void store(threadgroup uint4*, int, int, uint4) {{}}
+}};
+
+template <>
+struct Utq1MoeHiChunk<true> {{
+    static inline uint4 load(device const uint4* src, long row_off, int lane, int chunks) {{
+        return (lane + 32 < chunks) ? src[row_off + lane + 32] : uint4(0u);
+    }}
+    static inline void store(threadgroup uint4* stage, int lane, int chunks, uint4 v) {{
+        if (lane + 32 < chunks) stage[lane + 32] = v;
+    }}
+}};
+
+template <int K2>
+inline void utq1_mlx_moe_kloop_u16_t(
+    device const uint4* src,
+    device const ushort* su,
+    device const ushort* x_row_u16,
+    int x_bf16, int scale_bf16,
+    int tiles_k, int ntiles, long kstride,
+    int sg, int lane, int c, int t,
+    threadgroup uint4* stage,
+    threadgroup float (&sq)[16],
+    thread float& acc0, thread float& acc1)
+{{
+    constexpr bool HAS_HI = (4 * K2 > 32);
+    const int chunks = ntiles * K2;
+    threadgroup const uint* tile = (threadgroup const uint*)(stage + t * K2);
+    int kt = sg;
+    if (kt >= tiles_k) return;
+
+    long row_off = long(kt) * kstride;
+    uint4 pre0 = (lane < chunks) ? src[row_off + lane] : uint4(0u);
+    uint4 pre1 = Utq1MoeHiChunk<HAS_HI>::load(src, row_off, lane, chunks);
+    ushort qx = 0u, qs = 0u;
+    if (lane < 16) {{
+        int kk = 16 * kt + lane;
+        qx = x_row_u16[kk];
+        qs = su[kk];
+    }}
+
+    for (; kt < tiles_k; kt += kUtqSimdGroups) {{
+        if (lane < chunks) stage[lane] = pre0;
+        Utq1MoeHiChunk<HAS_HI>::store(stage, lane, chunks, pre1);
+        if (lane < 16) {{
+            sq[utq1_q_slot(lane)] = utq1_h2f(qx, x_bf16) * utq1_h2f(qs, scale_bf16);
+        }}
+        int nk = kt + kUtqSimdGroups;
+        if (nk < tiles_k) {{
+            long nrow = long(nk) * kstride;
+            if (lane < chunks) pre0 = src[nrow + lane];
+            pre1 = Utq1MoeHiChunk<HAS_HI>::load(src, nrow, lane, chunks);
+            if (lane < 16) {{
+                int kk = 16 * nk + lane;
+                qx = x_row_u16[kk];
+                qs = su[kk];
+            }}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < ntiles) {{
+            utq1_accum_1row_tile_t<K2>(tile, c, sq, acc0, acc1);
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+}}
+
 inline void utq1_mlx_moe_role_1slot(
     device const uint* trellis_slab,
     device const ushort* su_slab,
@@ -1516,14 +1606,11 @@ inline void utq1_mlx_moe_role_1slot(
     ulong tr_off, ulong su_off, ulong sv_off,
     int k2, int scale_bf16, int kp, int np,
     device const ushort* x_row_u16,
-    device const float* x_row_f32,
-    int input_is_f32, int x_bf16, int g, uint tid,
-    threadgroup uint4 (&s_tiles)[kUtqSimdGroups][64],
-    threadgroup float (&s_q)[kUtqSimdGroups][16],
-    threadgroup float (&s_red)[kUtqSimdGroups][kUtqGroupCols],
+    int x_bf16, int g, uint tid,
+    threadgroup Utq1MoeGuSmem& sm,
     threadgroup float (&y_out)[kUtqGroupCols],
     threadgroup Utq1ScanSmem& scan)
-{
+{{
     int sg = int(tid >> 5u), lane = int(tid & 31u), c = lane & 7, t = lane >> 3;
     int col0 = g * kUtqGroupCols;
     int ntiles = min((np - col0) / 16, 4);
@@ -1532,87 +1619,83 @@ inline void utq1_mlx_moe_role_1slot(
     device const uint4* src = (device const uint4*)(trellis_slab + tr_off) + long(col0 / 16) * k2;
     device const ushort* su = su_slab + su_off;
     device const ushort* sv = sv_slab + sv_off;
-    threadgroup uint4* stage = s_tiles[sg];
-    threadgroup const uint* tile = (threadgroup const uint*)(stage + t * k2);
+    threadgroup uint4* stage = sm.stage.tiles[sg];
+    threadgroup float (&sq)[16] = sm.stage.q[sg];
 
-    const bool need_guard = (input_is_f32 != 0 || x_bf16 != 0 || scale_bf16 != 0);
+    const bool need_guard = (x_bf16 != 0 || scale_bf16 != 0);
     bool any_unsafe = false;
-    if (need_guard) {
+    if (need_guard) {{
         uint local_unsafe = 0u;
-        for (int kk = int(tid); kk < kp; kk += kUtqThreads) {
-            float xv = input_is_f32 ? x_row_f32[kk] : utq1_h2f(x_row_u16[kk], x_bf16);
+        for (int kk = int(tid); kk < kp; kk += kUtqThreads) {{
+            float xv = utq1_h2f(x_row_u16[kk], x_bf16);
             float suv = utq1_h2f(su[kk], scale_bf16);
             local_unsafe |= utq1_pair_needs_ieee(xv, suv);
-        }
+        }}
         local_unsafe = simd_or(local_unsafe);
         if (lane == 0) scan.unsafe[sg] = local_unsafe;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint tg_unsafe = 0u;
         for (int w = 0; w < kUtqSimdGroups; ++w) tg_unsafe |= scan.unsafe[w];
         any_unsafe = (tg_unsafe != 0u);
-    }
+    }}
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    if (!any_unsafe) {
-        for (int kt = sg; kt < tiles_k; kt += kUtqSimdGroups) {
-            stage[lane] = (lane < chunks) ? src[long(kt) * kstride + lane] : uint4(0u);
-            stage[lane + 32] = (lane + 32 < chunks) ? src[long(kt) * kstride + lane + 32] : uint4(0u);
-            if (lane < 16) {
+    if (!any_unsafe) {{
+        switch (k2) {{
+            case  4: utq1_mlx_moe_kloop_u16_t< 4>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+            case  5: utq1_mlx_moe_kloop_u16_t< 5>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+            case  6: utq1_mlx_moe_kloop_u16_t< 6>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+            case  7: utq1_mlx_moe_kloop_u16_t< 7>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+            case  8: utq1_mlx_moe_kloop_u16_t< 8>(src, su, x_row_u16, x_bf16, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+            {hi_cases}
+            default: break;
+        }}
+    }} else {{
+        threadgroup const uint* tile = (threadgroup const uint*)(stage + t * k2);
+        for (int kt = sg; kt < tiles_k; kt += kUtqSimdGroups) {{
+            if (lane < chunks) stage[lane] = src[long(kt) * kstride + lane];
+            Utq1MoeHiChunk<{str(not max_k2_le8).lower()}>::store(
+                stage, lane, chunks,
+                Utq1MoeHiChunk<{str(not max_k2_le8).lower()}>::load(src, long(kt) * kstride, lane, chunks));
+            if (lane < 16) {{
                 int kk = 16 * kt + lane;
-                float xv = input_is_f32 ? x_row_f32[kk] : utq1_h2f(x_row_u16[kk], x_bf16);
+                float xv = utq1_h2f(x_row_u16[kk], x_bf16);
                 float suv = utq1_h2f(su[kk], scale_bf16);
-                s_q[sg][utq1_q_slot(lane)] = xv * suv;
-            }
+                sq[utq1_q_slot(lane)] = utq1_fmul_ieee(xv, suv);
+            }}
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (t < ntiles) {
-                utq1_accum_1row_tile_dispatch(tile, k2, c, s_q[sg], acc0, acc1);
-            }
+            if (t < ntiles) {{
+                utq1_accum_1row_tile_ieee_dispatch(tile, k2, c, sq, acc0, acc1);
+            }}
             simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else {
-        for (int kt = sg; kt < tiles_k; kt += kUtqSimdGroups) {
-            stage[lane] = (lane < chunks) ? src[long(kt) * kstride + lane] : uint4(0u);
-            stage[lane + 32] = (lane + 32 < chunks) ? src[long(kt) * kstride + lane + 32] : uint4(0u);
-            if (lane < 16) {
-                int kk = 16 * kt + lane;
-                float xv = input_is_f32 ? x_row_f32[kk] : utq1_h2f(x_row_u16[kk], x_bf16);
-                float suv = utq1_h2f(su[kk], scale_bf16);
-                s_q[sg][utq1_q_slot(lane)] = utq1_fmul_ieee(xv, suv);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (t < ntiles) {
-                utq1_accum_1row_tile_ieee_dispatch(tile, k2, c, s_q[sg], acc0, acc1);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-    int col_loc = 16 * t + c;
-    s_red[sg][col_loc] = acc0;
-    s_red[sg][col_loc + 8] = acc1;
+        }}
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < uint(kUtqGroupCols)) {
+    int col_loc = 16 * t + c;
+    sm.red[sg][col_loc] = acc0;
+    sm.red[sg][col_loc + 8] = acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(kUtqGroupCols)) {{
         int cc = int(tid);
         float s = 0.0f;
-        if (!any_unsafe) {
-            for (int w = 0; w < kUtqSimdGroups; ++w) s = s + s_red[w][cc];
-        } else {
-            for (int w = 0; w < kUtqSimdGroups; ++w) s = utq1_fadd_ieee(s, s_red[w][cc]);
-        }
+        if (!any_unsafe) {{
+            for (int w = 0; w < kUtqSimdGroups; ++w) s = s + sm.red[w][cc];
+        }} else {{
+            for (int w = 0; w < kUtqSimdGroups; ++w) s = utq1_fadd_ieee(s, sm.red[w][cc]);
+        }}
         int col = col0 + cc;
-        if (col < np) {
+        if (col < np) {{
             float sv_f = utq1_h2f(sv[col], scale_bf16);
             y_out[cc] = need_guard ? utq1_fmul_ieee(s, sv_f) : (s * sv_f);
-        } else {
+        }} else {{
             y_out[cc] = 0.0f;
-        }
-    }
+        }}
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-}
+}}
 """,
         source="""
-        threadgroup uint4 s_tiles[kUtqSimdGroups][64];
-        threadgroup float s_q[kUtqSimdGroups][16];
-        threadgroup float s_red[kUtqSimdGroups][kUtqGroupCols];
+        threadgroup Utq1MoeGuSmem sm;
         threadgroup float y_gate[kUtqGroupCols];
         threadgroup float y_up[kUtqGroupCols];
         threadgroup Utq1ScanSmem scan;
@@ -1643,7 +1726,7 @@ inline void utq1_mlx_moe_role_1slot(
             trellis_slab, su_slab, sv_slab,
             offsets_u64[e0 * 3 + 0], offsets_u64[e0 * 3 + 1], offsets_u64[e0 * 3 + 2],
             meta_i32[e0 * 4 + 0], meta_i32[e0 * 4 + 1], meta_i32[e0 * 4 + 2], meta_i32[e0 * 4 + 3],
-            x_row, nullptr, 0, x_bf16, g, tid, s_tiles, s_q, s_red, y_gate, scan);
+            x_row, x_bf16, g, tid, sm, y_gate, scan);
 
         if (num_roles == 3) {
             int e1 = eid * num_roles + 1;
@@ -1651,7 +1734,7 @@ inline void utq1_mlx_moe_role_1slot(
                 trellis_slab, su_slab, sv_slab,
                 offsets_u64[e1 * 3 + 0], offsets_u64[e1 * 3 + 1], offsets_u64[e1 * 3 + 2],
                 meta_i32[e1 * 4 + 0], meta_i32[e1 * 4 + 1], meta_i32[e1 * 4 + 2], meta_i32[e1 * 4 + 3],
-                x_row, nullptr, 0, x_bf16, g, tid, s_tiles, s_q, s_red, y_up, scan);
+                x_row, x_bf16, g, tid, sm, y_up, scan);
         }
         if (tid < uint(kUtqGroupCols)) {
             int cc = int(tid);
@@ -1666,109 +1749,106 @@ inline void utq1_mlx_moe_role_1slot(
 
 
 @lru_cache(maxsize=None)
-def _get_moe_down_kernel():
+def _get_moe_down_kernel(max_k2_le8: bool = False):
     _require_mlx()
+    max_chunks = 32 if max_k2_le8 else 64
+    hi_cases = "" if max_k2_le8 else """
+        case  9: utq1_mlx_moe_kloop_f32_t< 9>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 10: utq1_mlx_moe_kloop_f32_t<10>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 11: utq1_mlx_moe_kloop_f32_t<11>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 12: utq1_mlx_moe_kloop_f32_t<12>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 13: utq1_mlx_moe_kloop_f32_t<13>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 14: utq1_mlx_moe_kloop_f32_t<14>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+        case 16: utq1_mlx_moe_kloop_f32_t<16>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+    """
     return mx.fast.metal_kernel(
-        name="utq1_mlx_moe_gemv_down",
+        name=f"utq1_mlx_moe_gemv_down_{'le8' if max_k2_le8 else 'all'}",
         input_names=["trellis_slab", "su_slab", "sv_slab", "offsets_u64", "meta_i32", "act", "topk_ids", "params"],
         output_names=["y_slots"],
-        header=UTQ1_MLX_HEADER + """
-inline void utq1_mlx_moe_down_1slot(
-    device const uint* trellis_slab,
-    device const ushort* su_slab,
-    device const ushort* sv_slab,
-    ulong tr_off, ulong su_off, ulong sv_off,
-    int k2, int scale_bf16, int kp, int np,
+        header=UTQ1_MLX_HEADER + f"""
+union Utq1MoeDownSmem {{
+    struct {{
+        uint4 tiles[kUtqSimdGroups][{max_chunks}];
+        float q[kUtqSimdGroups][16];
+    }} stage;
+    float red[kUtqSimdGroups][kUtqGroupCols];
+}};
+
+template <bool HasHi>
+struct Utq1MoeDownHiChunk;
+
+template <>
+struct Utq1MoeDownHiChunk<false> {{
+    static inline uint4 load(device const uint4*, long, int, int) {{ return uint4(0u); }}
+    static inline void store(threadgroup uint4*, int, int, uint4) {{}}
+}};
+
+template <>
+struct Utq1MoeDownHiChunk<true> {{
+    static inline uint4 load(device const uint4* src, long row_off, int lane, int chunks) {{
+        return (lane + 32 < chunks) ? src[row_off + lane + 32] : uint4(0u);
+    }}
+    static inline void store(threadgroup uint4* stage, int lane, int chunks, uint4 v) {{
+        if (lane + 32 < chunks) stage[lane + 32] = v;
+    }}
+}};
+
+template <int K2>
+inline void utq1_mlx_moe_kloop_f32_t(
+    device const uint4* src,
+    device const ushort* su,
     device const float* x_row_f32,
-    int g, uint tid,
-    threadgroup uint4 (&s_tiles)[kUtqSimdGroups][64],
-    threadgroup float (&s_q)[kUtqSimdGroups][16],
-    threadgroup float (&s_red)[kUtqSimdGroups][kUtqGroupCols],
-    threadgroup float (&y_out)[kUtqGroupCols],
-    threadgroup Utq1ScanSmem& scan)
-{
-    int sg = int(tid >> 5u), lane = int(tid & 31u), c = lane & 7, t = lane >> 3;
-    int col0 = g * kUtqGroupCols;
-    int ntiles = min((np - col0) / 16, 4);
-    int tiles_k = kp / 16, tiles_n = np / 16, chunks = ntiles * k2;
-    long kstride = long(tiles_n) * k2;
-    device const uint4* src = (device const uint4*)(trellis_slab + tr_off) + long(col0 / 16) * k2;
-    device const ushort* su = su_slab + su_off;
-    device const ushort* sv = sv_slab + sv_off;
-    threadgroup uint4* stage = s_tiles[sg];
-    threadgroup const uint* tile = (threadgroup const uint*)(stage + t * k2);
+    int scale_bf16,
+    int tiles_k, int ntiles, long kstride,
+    int sg, int lane, int c, int t,
+    threadgroup uint4* stage,
+    threadgroup float (&sq)[16],
+    thread float& acc0, thread float& acc1)
+{{
+    constexpr bool HAS_HI = (4 * K2 > 32);
+    const int chunks = ntiles * K2;
+    threadgroup const uint* tile = (threadgroup const uint*)(stage + t * K2);
+    int kt = sg;
+    if (kt >= tiles_k) return;
 
-    uint local_unsafe = 0u;
-    for (int kk = int(tid); kk < kp; kk += kUtqThreads) {
-        local_unsafe |= utq1_pair_needs_ieee(x_row_f32[kk], utq1_h2f(su[kk], scale_bf16));
-    }
-    local_unsafe = simd_or(local_unsafe);
-    if (lane == 0) scan.unsafe[sg] = local_unsafe;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tg_unsafe = 0u;
-    for (int w = 0; w < kUtqSimdGroups; ++w) tg_unsafe |= scan.unsafe[w];
-    bool any_unsafe = (tg_unsafe != 0u);
+    long row_off = long(kt) * kstride;
+    uint4 pre0 = (lane < chunks) ? src[row_off + lane] : uint4(0u);
+    uint4 pre1 = Utq1MoeDownHiChunk<HAS_HI>::load(src, row_off, lane, chunks);
+    float qx = 0.0f;
+    ushort qs = 0u;
+    if (lane < 16) {{
+        int kk = 16 * kt + lane;
+        qx = x_row_f32[kk];
+        qs = su[kk];
+    }}
 
-    float acc0 = 0.0f, acc1 = 0.0f;
-    if (!any_unsafe) {
-        for (int kt = sg; kt < tiles_k; kt += kUtqSimdGroups) {
-            stage[lane] = (lane < chunks) ? src[long(kt) * kstride + lane] : uint4(0u);
-            stage[lane + 32] = (lane + 32 < chunks) ? src[long(kt) * kstride + lane + 32] : uint4(0u);
-            if (lane < 16) {
-                int kk = 16 * kt + lane;
-                float suv = utq1_h2f(su[kk], scale_bf16);
-                s_q[sg][utq1_q_slot(lane)] = x_row_f32[kk] * suv;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (t < ntiles) {
-                utq1_accum_1row_tile_dispatch(tile, k2, c, s_q[sg], acc0, acc1);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else {
-        for (int kt = sg; kt < tiles_k; kt += kUtqSimdGroups) {
-            stage[lane] = (lane < chunks) ? src[long(kt) * kstride + lane] : uint4(0u);
-            stage[lane + 32] = (lane + 32 < chunks) ? src[long(kt) * kstride + lane + 32] : uint4(0u);
-            if (lane < 16) {
-                int kk = 16 * kt + lane;
-                float suv = utq1_h2f(su[kk], scale_bf16);
-                s_q[sg][utq1_q_slot(lane)] = utq1_fmul_ieee(x_row_f32[kk], suv);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (t < ntiles) {
-                utq1_accum_1row_tile_ieee_dispatch(tile, k2, c, s_q[sg], acc0, acc1);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-    int col_loc = 16 * t + c;
-    s_red[sg][col_loc] = acc0;
-    s_red[sg][col_loc + 8] = acc1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < uint(kUtqGroupCols)) {
-        int cc = int(tid);
-        float s = 0.0f;
-        if (!any_unsafe) {
-            for (int w = 0; w < kUtqSimdGroups; ++w) s = s + s_red[w][cc];
-        } else {
-            for (int w = 0; w < kUtqSimdGroups; ++w) s = utq1_fadd_ieee(s, s_red[w][cc]);
-        }
-        int col = col0 + cc;
-        if (col < np) {
-            float sv_f = utq1_h2f(sv[col], scale_bf16);
-            y_out[cc] = utq1_fmul_ieee(s, sv_f);
-        } else {
-            y_out[cc] = 0.0f;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
+    for (; kt < tiles_k; kt += kUtqSimdGroups) {{
+        if (lane < chunks) stage[lane] = pre0;
+        Utq1MoeDownHiChunk<HAS_HI>::store(stage, lane, chunks, pre1);
+        if (lane < 16) {{
+            sq[utq1_q_slot(lane)] = qx * utq1_h2f(qs, scale_bf16);
+        }}
+        int nk = kt + kUtqSimdGroups;
+        if (nk < tiles_k) {{
+            long nrow = long(nk) * kstride;
+            if (lane < chunks) pre0 = src[nrow + lane];
+            pre1 = Utq1MoeDownHiChunk<HAS_HI>::load(src, nrow, lane, chunks);
+            if (lane < 16) {{
+                int kk = 16 * nk + lane;
+                qx = x_row_f32[kk];
+                qs = su[kk];
+            }}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < ntiles) {{
+            utq1_accum_1row_tile_t<K2>(tile, c, sq, acc0, acc1);
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+}}
 """,
-        source="""
-        threadgroup uint4 s_tiles[kUtqSimdGroups][64];
-        threadgroup float s_q[kUtqSimdGroups][16];
-        threadgroup float s_red[kUtqSimdGroups][kUtqGroupCols];
-        threadgroup float y_out[kUtqGroupCols];
+        source=f"""
+        threadgroup Utq1MoeDownSmem sm;
         threadgroup Utq1ScanSmem scan;
 
         int m = params[0], h = params[1], inter = params[2], topk = params[3];
@@ -1780,25 +1860,93 @@ inline void utq1_mlx_moe_down_1slot(
 
         int eid = topk_ids[slot];
         int col0 = g * kUtqGroupCols;
-        if (eid < 0 || eid >= num_experts) {
-            if (tid < uint(kUtqGroupCols)) {
+        if (eid < 0 || eid >= num_experts) {{
+            if (tid < uint(kUtqGroupCols)) {{
                 int col = col0 + int(tid);
                 if (col < h) y_slots[ulong(slot) * ulong(h) + ulong(col)] = 0.0f;
-            }
+            }}
             return;
-        }
-        device const float* act_row = act + ulong(slot) * ulong(inter);
+        }}
+        device const float* x_row_f32 = act + ulong(slot) * ulong(inter);
         int ed = eid * num_roles + (num_roles - 1);
-        utq1_mlx_moe_down_1slot(
-            trellis_slab, su_slab, sv_slab,
-            offsets_u64[ed * 3 + 0], offsets_u64[ed * 3 + 1], offsets_u64[ed * 3 + 2],
-            meta_i32[ed * 4 + 0], meta_i32[ed * 4 + 1], meta_i32[ed * 4 + 2], meta_i32[ed * 4 + 3],
-            act_row, g, tid, s_tiles, s_q, s_red, y_out, scan);
-        if (tid < uint(kUtqGroupCols)) {
+        ulong tr_off = offsets_u64[ed * 3 + 0];
+        ulong su_off = offsets_u64[ed * 3 + 1];
+        ulong sv_off = offsets_u64[ed * 3 + 2];
+        int k2 = meta_i32[ed * 4 + 0];
+        int scale_bf16 = meta_i32[ed * 4 + 1];
+        int kp = meta_i32[ed * 4 + 2];
+        int np = meta_i32[ed * 4 + 3];
+
+        int sg = int(tid >> 5u), lane = int(tid & 31u), c = lane & 7, t = lane >> 3;
+        int ntiles = min((np - col0) / 16, 4);
+        int tiles_k = kp / 16, tiles_n = np / 16, chunks = ntiles * k2;
+        long kstride = long(tiles_n) * k2;
+        device const uint4* src = (device const uint4*)(trellis_slab + tr_off) + long(col0 / 16) * k2;
+        device const ushort* su = su_slab + su_off;
+        device const ushort* sv = sv_slab + sv_off;
+        threadgroup uint4* stage = sm.stage.tiles[sg];
+        threadgroup float (&sq)[16] = sm.stage.q[sg];
+
+        uint local_unsafe = 0u;
+        for (int kk = int(tid); kk < kp; kk += kUtqThreads) {{
+            local_unsafe |= utq1_pair_needs_ieee(x_row_f32[kk], utq1_h2f(su[kk], scale_bf16));
+        }}
+        local_unsafe = simd_or(local_unsafe);
+        if (lane == 0) scan.unsafe[sg] = local_unsafe;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tg_unsafe = 0u;
+        for (int w = 0; w < kUtqSimdGroups; ++w) tg_unsafe |= scan.unsafe[w];
+        bool any_unsafe = (tg_unsafe != 0u);
+
+        float acc0 = 0.0f, acc1 = 0.0f;
+        if (!any_unsafe) {{
+            switch (k2) {{
+                case  4: utq1_mlx_moe_kloop_f32_t< 4>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+                case  5: utq1_mlx_moe_kloop_f32_t< 5>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+                case  6: utq1_mlx_moe_kloop_f32_t< 6>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+                case  7: utq1_mlx_moe_kloop_f32_t< 7>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+                case  8: utq1_mlx_moe_kloop_f32_t< 8>(src, su, x_row_f32, scale_bf16, tiles_k, ntiles, kstride, sg, lane, c, t, stage, sq, acc0, acc1); break;
+                {hi_cases}
+                default: break;
+            }}
+        }} else {{
+            threadgroup const uint* tile = (threadgroup const uint*)(stage + t * k2);
+            for (int kt = sg; kt < tiles_k; kt += kUtqSimdGroups) {{
+                if (lane < chunks) stage[lane] = src[long(kt) * kstride + lane];
+                Utq1MoeDownHiChunk<{str(not max_k2_le8).lower()}>::store(
+                    stage, lane, chunks,
+                    Utq1MoeDownHiChunk<{str(not max_k2_le8).lower()}>::load(src, long(kt) * kstride, lane, chunks));
+                if (lane < 16) {{
+                    int kk = 16 * kt + lane;
+                    float suv = utq1_h2f(su[kk], scale_bf16);
+                    sq[utq1_q_slot(lane)] = utq1_fmul_ieee(x_row_f32[kk], suv);
+                }}
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (t < ntiles) {{
+                    utq1_accum_1row_tile_ieee_dispatch(tile, k2, c, sq, acc0, acc1);
+                }}
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int col_loc = 16 * t + c;
+        sm.red[sg][col_loc] = acc0;
+        sm.red[sg][col_loc + 8] = acc1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(kUtqGroupCols)) {{
             int cc = int(tid);
+            float s = 0.0f;
+            if (!any_unsafe) {{
+                for (int w = 0; w < kUtqSimdGroups; ++w) s = s + sm.red[w][cc];
+            }} else {{
+                for (int w = 0; w < kUtqSimdGroups; ++w) s = utq1_fadd_ieee(s, sm.red[w][cc]);
+            }}
             int col = col0 + cc;
-            if (col < h) y_slots[ulong(slot) * ulong(h) + ulong(col)] = y_out[cc];
-        }
+            if (col < h) {{
+                float sv_f = utq1_h2f(sv[col], scale_bf16);
+                y_slots[ulong(slot) * ulong(h) + ulong(col)] = utq1_fmul_ieee(s, sv_f);
+            }}
+        }}
         """,
     )
 
@@ -2760,11 +2908,110 @@ class Utq1MoE(_BaseModule):
         assert hidden_size is not None and inter_size is not None
         self.hidden_size = hidden_size
         self.intermediate_size = inter_size
+        self.max_k2_le8 = all(row[0] <= 8 for row in meta_rows)
         self.trellis_slab = mx.concatenate(tr_chunks, axis=0)
         self.su_slab = mx.concatenate(su_chunks, axis=0)
         self.sv_slab = mx.concatenate(sv_chunks, axis=0)
         self.offsets_u64 = mx.array(offsets_rows, dtype=mx.uint64).reshape(-1)
         self.meta_i32 = mx.array(meta_rows, dtype=mx.int32).reshape(-1)
+        self._clamp_arr = mx.array([self.clamp_limit], dtype=mx.float32)
+        self._sh16_u32 = mx.array(16, dtype=mx.uint32)
+        self._f32_param_cache: dict = {}
+
+    @classmethod
+    def from_packed_slabs(
+        cls,
+        *,
+        trellis_slab,
+        su_slab,
+        sv_slab,
+        offsets_u64,
+        meta_i32,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        act_kind: int = ACT_SILU,
+        clamp_limit: float = 0.0,
+        max_k2: Optional[int] = None,
+    ) -> "Utq1MoE":
+        """Construct ``Utq1MoE`` directly from pre-packed contiguous UMA slabs (fast multi-expert load)."""
+        _require_mlx()
+        if num_experts <= 0 or hidden_size <= 0 or intermediate_size <= 0:
+            raise ValueError("num_experts, hidden_size, and intermediate_size must be positive")
+        if (hidden_size % 16) != 0 or (intermediate_size % 16) != 0:
+            raise ValueError("hidden_size and intermediate_size must be multiples of 16")
+        act_k = int(act_kind)
+        if act_k not in (ACT_SILU, ACT_GELU_TANH, ACT_RELU2):
+            raise ValueError(f"Unsupported act_kind={act_k}")
+        clamp_v = float(clamp_limit)
+        if not math.isfinite(clamp_v) or clamp_v < 0.0:
+            raise ValueError(f"clamp_limit must be finite and >= 0, got {clamp_limit}")
+        if clamp_v > 0.0 and act_k != ACT_SILU:
+            raise ValueError("clamp_limit > 0 is only supported for ACT_SILU")
+        num_roles = 3 if act_k != ACT_RELU2 else 2
+        if int(offsets_u64.size) != num_experts * num_roles * 3 or offsets_u64.dtype != mx.uint64:
+            raise ValueError("Invalid offsets_u64 shape or dtype")
+        if int(meta_i32.size) != num_experts * num_roles * 4 or meta_i32.dtype != mx.int32:
+            raise ValueError("Invalid meta_i32 shape or dtype")
+        if trellis_slab.dtype != mx.uint32 or su_slab.dtype != mx.uint16 or sv_slab.dtype != mx.uint16:
+            raise ValueError("Invalid slab dtypes: expected uint32 trellis_slab and uint16 su_slab/sv_slab")
+
+        obj = cls.__new__(cls)
+        _BaseModule.__init__(obj)
+        obj.act_kind = act_k
+        obj.clamp_limit = clamp_v
+        obj.num_experts = int(num_experts)
+        obj.has_up = act_k != ACT_RELU2
+        obj.num_roles = num_roles
+        obj.hidden_size = int(hidden_size)
+        obj.intermediate_size = int(intermediate_size)
+        obj.max_k2_le8 = (max_k2 is not None and int(max_k2) <= 8)
+        obj.trellis_slab = mx.contiguous(trellis_slab).reshape(-1)
+        obj.su_slab = mx.contiguous(su_slab).reshape(-1)
+        obj.sv_slab = mx.contiguous(sv_slab).reshape(-1)
+        obj.offsets_u64 = mx.contiguous(offsets_u64).reshape(-1)
+        obj.meta_i32 = mx.contiguous(meta_i32).reshape(-1)
+        obj._clamp_arr = mx.array([clamp_v], dtype=mx.float32)
+        obj._sh16_u32 = mx.array(16, dtype=mx.uint32)
+        obj._f32_param_cache = {}
+        return obj
+
+    def _get_f32_decode_entry(self, m: int, topk: int, x_bf16: int):
+        key = (m, topk, x_bf16)
+        entry = self._f32_param_cache.get(key)
+        if entry is None:
+            total_slots = m * topk
+            gu_gx = ((self.intermediate_size + 63) // 64) * 256
+            dn_gx = ((self.hidden_size + 63) // 64) * 256
+            rd_gx = ((self.hidden_size + 15) // 16) * 16
+            rd_gy = ((m + 15) // 16) * 16
+            _check_mlx_grid_i32(gu_gx, total_slots, 1, op="Utq1MoE(f32_gu)")
+            _check_mlx_grid_i32(dn_gx, total_slots, 1, op="Utq1MoE(f32_down)")
+            _check_mlx_grid_i32(rd_gx, rd_gy, 1, op="Utq1MoE(f32_reduce)")
+            gu_params = mx.array(
+                [m, self.hidden_size, self.intermediate_size, topk, self.num_experts, self.num_roles, x_bf16, self.act_kind],
+                dtype=mx.int32,
+            )
+            down_params = mx.array(
+                [m, self.hidden_size, self.intermediate_size, topk, self.num_experts, self.num_roles],
+                dtype=mx.int32,
+            )
+            red_params = mx.array([m, self.hidden_size, topk, self.num_experts, x_bf16], dtype=mx.int32)
+            entry = (
+                _get_moe_gu_kernel(self.max_k2_le8),
+                _get_moe_down_kernel(self.max_k2_le8),
+                _get_moe_reduce_kernel(),
+                gu_params,
+                down_params,
+                red_params,
+                gu_gx,
+                dn_gx,
+                rd_gx,
+                rd_gy,
+            )
+            if m <= 8:
+                self._f32_param_cache[key] = entry
+        return entry
 
     def __call__(self, x, topk_ids, topk_weights):
         if x.ndim < 2 or x.dtype not in (mx.float16, mx.bfloat16):
@@ -2791,22 +3038,23 @@ class Utq1MoE(_BaseModule):
             return mx.zeros(orig_shape, dtype=x.dtype)
 
         x2d = mx.contiguous(x.reshape(m, self.hidden_size))
-        # Range-check in source dtype BEFORE casting int64 -> int32 to prevent 32-bit wrap-around!
         ids_raw = mx.contiguous(topk_ids.reshape(-1))
-        valid_ids = (ids_raw >= 0) & (ids_raw < self.num_experts)
-        ids_i32 = mx.where(valid_ids, ids_raw, -1).astype(mx.int32)
         if topk_weights.dtype == mx.float32:
             w_f32 = mx.contiguous(topk_weights.reshape(-1))
         elif topk_weights.dtype == mx.bfloat16:
+            # Bitwise shift preserves BF16 subnormals identically even on Apple GPU DAZ/FTZ.
             w_u32 = mx.contiguous(topk_weights.reshape(-1)).view(mx.uint16).astype(mx.uint32)
-            w_f32 = (w_u32 << mx.array(16, dtype=mx.uint32)).view(mx.float32)
+            w_f32 = (w_u32 << self._sh16_u32).view(mx.float32)
         else:
             w_f32 = mx.contiguous(topk_weights.reshape(-1).astype(mx.float32))
         x_bf16 = 1 if x.dtype == mx.bfloat16 else 0
         total_slots = m * topk
-        clamp_arr = mx.array([self.clamp_limit], dtype=mx.float32)
+        clamp_arr = self._clamp_arr
 
         if utq1_moe_is_h16(m, topk, self.num_experts):
+            # Range-check in source dtype BEFORE casting int64 -> int32 to prevent 32-bit wrap-around!
+            valid_ids = (ids_raw >= 0) & (ids_raw < self.num_experts)
+            ids_i32 = mx.where(valid_ids, ids_raw, -1).astype(mx.int32)
             # Frozen Mode H16 grouped-expert MMA prefill (M > 8 and M*topk > 4*E),
             # 100% on-device GPU routing & chunk planning (zero host syncs).
             if total_slots > 0x7FFFFFF0 or self.num_experts > 0x7FFFFFFE:
@@ -2911,46 +3159,45 @@ class Utq1MoE(_BaseModule):
             )
             return out_u16.view(x.dtype).reshape(orig_shape)
 
-        # Mode F32 decode path (M <= 8 or M*topk <= 4*E)
-        _check_mlx_grid_i32(((self.intermediate_size + 63) // 64) * 256, total_slots, 1, op="Utq1MoE(f32_gu)")
-        _check_mlx_grid_i32(((self.hidden_size + 63) // 64) * 256, total_slots, 1, op="Utq1MoE(f32_down)")
-        _check_mlx_grid_i32(((self.hidden_size + 15) // 16) * 16, ((m + 15) // 16) * 16, 1, op="Utq1MoE(f32_reduce)")
-        gu_params = mx.array(
-            [m, self.hidden_size, self.intermediate_size, topk, self.num_experts, self.num_roles, x_bf16, self.act_kind],
-            dtype=mx.int32,
+        # Mode F32 decode path (M <= 8 or M*topk <= 4*E).
+        # Metal kernels already bounds-check `eid < 0 || eid >= num_experts` for int32;
+        # only int64 requires range-clamping before narrowing to int32 to avoid wrap-around.
+        if ids_raw.dtype == mx.int32:
+            ids_i32 = ids_raw
+        else:
+            valid_ids = (ids_raw >= 0) & (ids_raw < self.num_experts)
+            ids_i32 = mx.where(valid_ids, ids_raw, -1).astype(mx.int32)
+
+        gu_k, dn_k, rd_k, gu_params, down_params, red_params, gu_gx, dn_gx, rd_gx, rd_gy = (
+            self._get_f32_decode_entry(m, topk, x_bf16)
         )
-        (act,) = _get_moe_gu_kernel()(
+        (act,) = gu_k(
             inputs=[
                 self.trellis_slab, self.su_slab, self.sv_slab,
                 self.offsets_u64, self.meta_i32,
                 x2d.view(mx.uint16), ids_i32, gu_params, clamp_arr,
             ],
-            grid=(((self.intermediate_size + 63) // 64) * 256, total_slots, 1),
+            grid=(gu_gx, total_slots, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(total_slots, self.intermediate_size)],
             output_dtypes=[mx.float32],
         )
 
-        down_params = mx.array(
-            [m, self.hidden_size, self.intermediate_size, topk, self.num_experts, self.num_roles],
-            dtype=mx.int32,
-        )
-        (y_slots,) = _get_moe_down_kernel()(
+        (y_slots,) = dn_k(
             inputs=[
                 self.trellis_slab, self.su_slab, self.sv_slab,
                 self.offsets_u64, self.meta_i32,
                 act, ids_i32, down_params,
             ],
-            grid=(((self.hidden_size + 63) // 64) * 256, total_slots, 1),
+            grid=(dn_gx, total_slots, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(total_slots, self.hidden_size)],
             output_dtypes=[mx.float32],
         )
 
-        red_params = mx.array([m, self.hidden_size, topk, self.num_experts, x_bf16], dtype=mx.int32)
-        (out_u16,) = _get_moe_reduce_kernel()(
+        (out_u16,) = rd_k(
             inputs=[y_slots, ids_i32, w_f32, red_params],
-            grid=(((self.hidden_size + 15) // 16) * 16, ((m + 15) // 16) * 16, 1),
+            grid=(rd_gx, rd_gy, 1),
             threadgroup=(16, 16, 1),
             output_shapes=[(m, self.hidden_size)],
             output_dtypes=[mx.uint16],

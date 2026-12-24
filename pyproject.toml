@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pqx-metal"
-version = "0.1.0"
-description = "Native Apple Silicon Metal and MLX backend for PQX v1.0 UTQ1 cubic trellis quantization"
+version = "0.2.0"
+description = "Native Apple Silicon Metal and MLX backend for PQX v1.0 (URTQ) cubic trellis quantization"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
     { name = "PrismaQuant Contributors" },
 ]
-keywords = ["quantization", "trellis", "utq1", "pqx", "metal", "mlx", "apple-silicon", "llm"]
+keywords = ["quantization", "trellis", "urtq", "utq1", "pqx", "metal", "mlx", "apple-silicon", "llm", "qwen4"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -33,9 +33,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mlx = ["mlx>=0.33.0", "safetensors>=0.4", "zstandard>=0.21", "tokenizers>=0.19"]
+mlx = [
+    "mlx>=0.33.0",
+    "safetensors>=0.4",
+    "zstandard>=0.21",
+    "tokenizers>=0.19",
+    "tiktoken>=0.7",
+    "huggingface_hub>=0.24",
+]
 mps = ["torch>=2.3", "safetensors>=0.4", "zstandard>=0.21"]
-dev = ["pytest>=7.0", "safetensors>=0.4", "zstandard>=0.21"]
+dev = ["pytest>=7.0", "safetensors>=0.4", "zstandard>=0.21", "tiktoken>=0.7"]
+
+[project.scripts]
+pqx-metal = "pqx_metal.cli:main"
 
 [project.urls]
 Homepage = "https://prismaquant.org"
