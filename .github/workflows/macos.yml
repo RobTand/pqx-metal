@@ -1,0 +1,55 @@
+name: macOS Apple Silicon CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 (Metal ObjC++ build + MLX package + pytest)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify Apple Silicon runner and toolchain
+        run: |
+          uname -a
+          test "$(uname -m)" = "arm64"
+          xcrun -sdk macosx --find clang++
+
+      - name: Build standalone Objective-C++ Metal dylib and CLI (-Wall -Wextra -Werror)
+        run: |
+          make -C metal clean all
+          ls -lh metal/libpqx_metal.dylib metal/pqx_metal_cli
+
+      - name: Install package with MLX and test extras
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m pip install -e ".[mlx,dev]"
+
+      - name: Run unit tests on macOS arm64
+        run: pytest -q
+
+      - name: Build sdist and wheel + CLI entrypoint smoke
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+          python -m venv "${RUNNER_TEMP}/clean_macos_env"
+          "${RUNNER_TEMP}/clean_macos_env/bin/python" -m pip install --upgrade pip
+          "${RUNNER_TEMP}/clean_macos_env/bin/python" -m pip install dist/*.whl
+          "${RUNNER_TEMP}/clean_macos_env/bin/pqx-metal" --help
+          "${RUNNER_TEMP}/clean_macos_env/bin/python" - <<'PY'
+          import pqx_metal
+          from pqx_metal import CANONICAL_BOOK_1021_SHA256
+          from pqx_metal.reference import utq1_codeword_book_sha256
+          assert utq1_codeword_book_sha256() == CANONICAL_BOOK_1021_SHA256
+          print("macOS arm64 wheel verified:", pqx_metal.__file__)
+          PY
