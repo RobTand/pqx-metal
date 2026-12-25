@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pqx_metal.loader import PqxCheckpoint, PqxValidationError
+from pqx_metal.loader import URTQ1_QUANT_FORMATS, PqxCheckpoint, PqxValidationError
 from pqx_metal.reference import UTQ1_MAGIC, UTQ1_VALID_K2, utq1_decode_cpu
 
 ORACLE_NPZ = Path(__file__).resolve().parent.parent / "oracle_data" / "oracle_golden.npz"
@@ -66,11 +66,14 @@ def _make_utq1_checkpoint(
     su_f16: np.ndarray | None = None,
     sv_f16: np.ndarray | None = None,
     zst_sidecar: bool = True,
+    wire_format: str = "utq1",
 ) -> Path:
-    """Write a minimal valid PQX v1.0 UTQ1 checkpoint into `dst`."""
+    """Write a minimal valid PQX v1.0 URTQ1 or legacy UTQ1 checkpoint into `dst`."""
     dst.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(100 + k2)
     bits: int | float = k2 // 2 if (k2 % 2 == 0) else (k2 / 2.0)
+    codebook = "urtq1_cubic" if wire_format == "urtq1" else "utq1_cubic"
+    marker_sfx = ".urtq1" if wire_format == "urtq1" else ".utq1"
 
     if trellis is None:
         trellis = rng.integers(-32768, 32768, size=(k // 16, n // 16, 8 * k2), dtype=np.int16)
@@ -84,15 +87,15 @@ def _make_utq1_checkpoint(
         "format_version": "1.0",
         "compat_profile": "pqx-1.0",
         "bits": bits,
-        "codebook": "utq1_cubic",
-        "must_understand": ["utq1", "custom_rotation"],
+        "codebook": codebook,
+        "must_understand": [wire_format, "custom_rotation"],
     }
     (dst / "config.json").write_text(json.dumps({"quantization_config": qcfg}), encoding="utf-8")
 
     sidecar = dict(qcfg)
     sidecar["leaf_defaults"] = {
-        "quant_format": "utq1",
-        "codebook": "utq1_cubic",
+        "quant_format": wire_format,
+        "codebook": codebook,
         "bits_per_weight": bits,
         "rotation": {"kind": "none", "block_size": 0, "sides": "none", "scale_dtype": "fp16"},
     }
@@ -104,7 +107,7 @@ def _make_utq1_checkpoint(
 
     tensors = {
         "proj.ext.trellis": np.ascontiguousarray(trellis, dtype=np.int16),
-        "proj.utq1": np.array(UTQ1_MAGIC, dtype=np.int32),
+        f"proj{marker_sfx}": np.array(UTQ1_MAGIC, dtype=np.int32),
         "proj.su": np.ascontiguousarray(su_f16, dtype=np.float16),
         "proj.sv": np.ascontiguousarray(sv_f16, dtype=np.float16),
     }
@@ -113,14 +116,16 @@ def _make_utq1_checkpoint(
 
 
 def test_load_optional_external_qwen3_utq1_checkpoint():
-    """Optional integration test when PQX_METAL_TEST_MODEL_DIR points to a full UTQ1 checkpoint."""
+    """Optional integration test when PQX_METAL_TEST_MODEL_DIR points to a full URTQ1/UTQ1 checkpoint."""
     model_dir_env = os.environ.get("PQX_METAL_TEST_MODEL_DIR")
     if not model_dir_env:
         pytest.skip("Set PQX_METAL_TEST_MODEL_DIR to run full-model checkpoint integration test")
     ckpt = PqxCheckpoint(Path(model_dir_env), verify_utq1_magic=True)
     summary = ckpt.summary()
-    assert summary["num_utq1_leaves"] > 0
-    first_leaf_name = next(iter(ckpt.utq1_leaves))
+    assert summary["num_urtq1_leaves"] > 0
+    first_leaf_name = next(
+        name for name, lf in ckpt.leaves.items() if lf.quant_format in URTQ1_QUANT_FORMATS
+    )
     leaf = ckpt.load_utq1_leaf_numpy(first_leaf_name)
     w_slice = utq1_decode_cpu(leaf["trellis"][:2, :2, :], leaf["k2"])
     assert w_slice.shape == (32, 32)
@@ -128,8 +133,9 @@ def test_load_optional_external_qwen3_utq1_checkpoint():
     assert float(np.min(np.abs(w_slice.astype(np.float32)))) >= 4.5e-4
 
 
-def test_load_all_12_utq1_zst_checkpoints(tmp_path: Path):
-    """Validate .json.zst sidecar loading, physical .utq1 marker, and exact decode across all 12 rates."""
+@pytest.mark.parametrize("wire_format", ["urtq1", "utq1"])
+def test_load_all_12_utq1_zst_checkpoints(tmp_path: Path, wire_format: str):
+    """Validate .json.zst sidecar loading, physical .urtq1/.utq1 marker, and exact decode across all 12 rates."""
     oracle = np.load(ORACLE_NPZ)
     num_cases = int(oracle["num_cases"][0])
     assert num_cases == len(UTQ1_VALID_K2)
@@ -142,12 +148,17 @@ def test_load_all_12_utq1_zst_checkpoints(tmp_path: Path):
         tr = oracle[pfx + "trellis"]
         exp_dec = oracle[pfx + "exp_decode"]
 
-        ckpt_dir = _make_utq1_checkpoint(tmp_path / f"k2_{k2}", k2=k2, k=k, n=n, trellis=tr)
+        ckpt_dir = _make_utq1_checkpoint(
+            tmp_path / f"{wire_format}_k2_{k2}", k2=k2, k=k, n=n, trellis=tr, wire_format=wire_format
+        )
         ckpt = PqxCheckpoint(ckpt_dir, verify_utq1_magic=True)
+        assert ckpt.wire_format == wire_format
+        assert ckpt.leaves["proj"].quant_format == wire_format
+        assert ckpt.leaves["proj"].is_urtq1 is True
         leaf = ckpt.load_utq1_leaf_numpy("proj")
         assert leaf["k2"] == k2
         decoded = utq1_decode_cpu(leaf["trellis"], leaf["k2"])
-        assert np.array_equal(decoded.view("<u2"), exp_dec), f"Loader decode mismatch on k2={k2}"
+        assert np.array_equal(decoded.view("<u2"), exp_dec), f"Loader decode mismatch on {wire_format} k2={k2}"
     assert seen_k2 == set(UTQ1_VALID_K2)
 
 
@@ -443,3 +454,80 @@ def test_per_leaf_activation_precision_v2_and_torch_dtypes(tmp_path: Path):
     (dst / "quantization_config.json").write_text(json.dumps(sc), encoding="utf-8")
     with pytest.raises(PqxValidationError, match="per_leaf_activation_precision"):
         PqxCheckpoint(dst)
+
+
+def test_urtq1_wire_inspect_and_fail_closed_mixing(tmp_path: Path):
+    """Canonical urtq1 checkpoints validate & inspect cleanly; mixing urtq1/utq1 tokens or markers fails closed."""
+    from pqx_metal.cli import inspect_checkpoint
+
+    # 1. Canonical urtq1 checkpoint with activation_bits=8 and inspect_checkpoint
+    dst = _make_utq1_checkpoint(tmp_path / "canon_urtq1", zst_sidecar=False, wire_format="urtq1")
+    info = inspect_checkpoint(dst)
+    assert info["wire_format"] == "urtq1"
+    assert info["codebook"] == "urtq1_cubic"
+    assert info["num_urtq1_leaves"] == 1
+    assert info["num_utq1_leaves"] == 1
+    # Marker tensor (4 bytes) excluded from non-MoE active weight bytes
+    assert info["text_non_moe_bytes"] == info["total_tensor_bytes"] - 4
+
+    # 2. Corrupted .urtq1 physical marker magic must fail closed
+    dst_bad_magic = _make_utq1_checkpoint(tmp_path / "urtq1_bad_magic", wire_format="urtq1")
+    st_path = dst_bad_magic / "model.safetensors"
+    raw = bytearray(st_path.read_bytes())
+    pos = raw.find(struct.pack("<I", UTQ1_MAGIC))
+    assert pos > 0
+    raw[pos : pos + 4] = b"\x00\x00\x00\x00"
+    st_path.write_bytes(bytes(raw))
+    with pytest.raises(PqxValidationError, match="URTQ1 marker mismatch"):
+        PqxCheckpoint(dst_bad_magic)
+
+    # 3. Mixing codebook='urtq1_cubic' with must_understand=['utq1', ...] must fail closed
+    dst_mix_mu = _make_utq1_checkpoint(tmp_path / "mix_mu", zst_sidecar=False, wire_format="urtq1")
+    cfg = json.loads((dst_mix_mu / "config.json").read_text(encoding="utf-8"))
+    cfg["quantization_config"]["must_understand"] = ["utq1", "urtq1", "custom_rotation"]
+    (dst_mix_mu / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    sc = json.loads((dst_mix_mu / "quantization_config.json").read_text(encoding="utf-8"))
+    sc["must_understand"] = ["utq1", "urtq1", "custom_rotation"]
+    (dst_mix_mu / "quantization_config.json").write_text(json.dumps(sc), encoding="utf-8")
+    with pytest.raises(PqxValidationError, match="cannot mix must_understand wire tokens"):
+        PqxCheckpoint(dst_mix_mu)
+
+    # 4. Mixing codebook='urtq1_cubic' with leaf quant_format='utq1' must fail closed
+    dst_mix_leaf = _make_utq1_checkpoint(tmp_path / "mix_leaf", zst_sidecar=False, wire_format="urtq1")
+    sc2 = json.loads((dst_mix_leaf / "quantization_config.json").read_text(encoding="utf-8"))
+    sc2["leaf_defaults"]["quant_format"] = "utq1"
+    (dst_mix_leaf / "quantization_config.json").write_text(json.dumps(sc2), encoding="utf-8")
+    with pytest.raises(PqxValidationError, match="does not match checkpoint wire format"):
+        PqxCheckpoint(dst_mix_leaf)
+
+    # 5. Mixing codebook='urtq1_cubic' with physical .utq1 marker tensor must fail closed
+    dst_mix_sfx = _make_utq1_checkpoint(tmp_path / "mix_sfx", zst_sidecar=False, wire_format="urtq1")
+    orig = (dst_mix_sfx / "model.safetensors").read_bytes()
+    hdr_len = struct.unpack("<Q", orig[:8])[0]
+    hdr = json.loads(orig[8 : 8 + hdr_len].decode("utf-8"))
+    hdr["proj.utq1"] = hdr.pop("proj.urtq1")
+    new_hdr = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    (dst_mix_sfx / "model.safetensors").write_bytes(struct.pack("<Q", len(new_hdr)) + new_hdr + orig[8 + hdr_len :])
+    with pytest.raises(PqxValidationError, match="forbidden legacy suffix '.utq1'"):
+        PqxCheckpoint(dst_mix_sfx)
+
+    # 6. activation_bits=8 requires per_leaf_activation_precision_v2 and invalid activation_bits fails closed
+    dst_ab = _make_utq1_checkpoint(tmp_path / "act_bits", zst_sidecar=False, wire_format="urtq1")
+    sc3 = json.loads((dst_ab / "quantization_config.json").read_text(encoding="utf-8"))
+    sc3["leaf_defaults"]["activation_bits"] = 8
+    (dst_ab / "quantization_config.json").write_text(json.dumps(sc3), encoding="utf-8")
+    with pytest.raises(PqxValidationError, match="per_leaf_activation_precision"):
+        PqxCheckpoint(dst_ab)
+
+    cfg3 = json.loads((dst_ab / "config.json").read_text(encoding="utf-8"))
+    cfg3["quantization_config"]["must_understand"] = ["custom_rotation", "per_leaf_activation_precision_v2", "urtq1"]
+    (dst_ab / "config.json").write_text(json.dumps(cfg3), encoding="utf-8")
+    sc3["must_understand"] = cfg3["quantization_config"]["must_understand"]
+    (dst_ab / "quantization_config.json").write_text(json.dumps(sc3), encoding="utf-8")
+    ckpt_ab = PqxCheckpoint(dst_ab)
+    assert ckpt_ab.leaves["proj"].activation_bits == 8
+
+    sc3["leaf_defaults"]["activation_bits"] = 3
+    (dst_ab / "quantization_config.json").write_text(json.dumps(sc3), encoding="utf-8")
+    with pytest.raises(PqxValidationError, match="Unsupported activation_bits"):
+        PqxCheckpoint(dst_ab)

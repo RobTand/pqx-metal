@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pqx-metal"
-version = "0.2.0"
+version = "0.2.1"
 description = "Native Apple Silicon Metal and MLX backend for PQX v1.0 (URTQ) cubic trellis quantization"
 readme = "README.md"
 license = "MIT"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "PrismaQuant Contributors" },
 ]
-keywords = ["quantization", "trellis", "urtq", "utq1", "pqx", "metal", "mlx", "apple-silicon", "llm", "qwen4"]
+keywords = ["quantization", "trellis", "urtq", "urtq1", "utq1", "pqx", "metal", "mlx", "apple-silicon", "llm", "qwen4"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

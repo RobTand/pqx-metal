@@ -16,7 +16,12 @@ from typing import Dict, List, Optional, Set, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from .loader import PqxCheckpoint, PqxValidationError
+from .loader import (
+    URTQ1_MARKER_SUFFIXES,
+    URTQ1_QUANT_FORMATS,
+    PqxCheckpoint,
+    PqxValidationError,
+)
 
 
 class KVCache:
@@ -86,11 +91,9 @@ def _consume_linear_mlx(ckpt: PqxCheckpoint, leaf_name: str, prefill_mode: str, 
     if leaf_name not in ckpt.leaves:
         raise PqxValidationError(f"Missing required Qwen3 linear leaf: {leaf_name!r}")
     lf = ckpt.leaves[leaf_name]
-    if lf.quant_format == "utq1":
-        for sfx in (".ext.trellis", ".utq1", ".su", ".sv"):
-            consumed.add(lf.tensors[sfx].key)
-        if ".bias" in lf.tensors:
-            consumed.add(lf.tensors[".bias"].key)
+    if lf.quant_format in URTQ1_QUANT_FORMATS:
+        for te in lf.tensors.values():
+            consumed.add(te.key)
         return ckpt.load_utq1_linear_mlx(leaf_name, prefill_mode=prefill_mode)
     if ".weight" not in lf.tensors:
         raise PqxValidationError(f"Passthrough linear leaf {leaf_name!r} missing .weight tensor")
@@ -277,7 +280,7 @@ class Qwen3Utq1Model(nn.Module):
 
         # Total resident model bytes read per single-token decode step (weights + scales + norms + head)
         self.decode_weight_bytes = sum(
-            t.n_bytes for t in self.ckpt.tensors.values() if not t.key.endswith(".utq1")
+            t.n_bytes for t in self.ckpt.tensors.values() if not t.key.endswith(URTQ1_MARKER_SUFFIXES)
         )
 
     def make_cache(self, step: int = 256) -> List[KVCache]:

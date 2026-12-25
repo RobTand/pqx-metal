@@ -11,7 +11,12 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
-from .loader import PqxCheckpoint, PqxValidationError
+from .loader import (
+    URTQ1_MARKER_SUFFIXES,
+    URTQ1_QUANT_FORMATS,
+    PqxCheckpoint,
+    PqxValidationError,
+)
 from .ring import MUL1_CODEBOOK
 from .tokenization import PqxTokenizer, load_tokenizer
 
@@ -41,18 +46,22 @@ def inspect_checkpoint(model_dir: str | Path) -> Dict[str, Any]:
     qcfg = cfg.get("quantization_config") or {}
     model_type = str(cfg.get("model_type", "unknown"))
 
-    utq1_leaves = [leaf for leaf in ckpt.leaves.values() if leaf.quant_format == "utq1" and leaf.k2 is not None]
-    rate_hist = Counter(int(leaf.k2) for leaf in utq1_leaves if leaf.k2 is not None)
-    act_hist = Counter(leaf.activation_format or "bf16" for leaf in utq1_leaves)
+    urtq1_leaves = [
+        leaf for leaf in ckpt.leaves.values() if leaf.quant_format in URTQ1_QUANT_FORMATS and leaf.k2 is not None
+    ]
+    rate_hist = Counter(int(leaf.k2) for leaf in urtq1_leaves if leaf.k2 is not None)
+    act_hist = Counter(leaf.activation_format or "bf16" for leaf in urtq1_leaves)
     num_shards = len({t.shard_path for t in ckpt.tensors.values()})
 
     total_shard_bytes = sum(t.n_bytes for t in ckpt.tensors.values())
-    moe_bytes = sum(t.n_bytes for k, t in ckpt.tensors.items() if ".mlp.experts." in k and not k.endswith(".utq1"))
+    moe_bytes = sum(
+        t.n_bytes for k, t in ckpt.tensors.items() if ".mlp.experts." in k and not k.endswith(URTQ1_MARKER_SUFFIXES)
+    )
     non_moe_bytes = sum(
         t.n_bytes
         for k, t in ckpt.tensors.items()
         if ".mlp.experts." not in k
-        and not k.endswith(".utq1")
+        and not k.endswith(URTQ1_MARKER_SUFFIXES)
         and not k.startswith(("model.visual.", "visual.", "mtp."))
     )
     optional_bytes = sum(
@@ -64,12 +73,14 @@ def inspect_checkpoint(model_dir: str | Path) -> Dict[str, Any]:
         "model_type": model_type,
         "architectures": cfg.get("architectures", []),
         "compat_profile": qcfg.get("compat_profile"),
+        "wire_format": ckpt.wire_format,
         "codebook": qcfg.get("codebook"),
         "bits": qcfg.get("bits"),
         "must_understand": list(qcfg.get("must_understand", [])),
         "num_shards": num_shards,
         "num_tensors": len(ckpt.tensors),
-        "num_utq1_leaves": len(utq1_leaves),
+        "num_urtq1_leaves": len(urtq1_leaves),
+        "num_utq1_leaves": len(urtq1_leaves),
         "rate_histogram_bpw": {f"{k2 / 2.0:.1f}": int(cnt) for k2, cnt in sorted(rate_hist.items())},
         "activation_format_histogram": dict(sorted(act_hist.items())),
         "total_tensor_bytes": int(total_shard_bytes),
@@ -248,7 +259,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     bits = info["bits"]
     bits_s = f"{bits:.3f} bpp" if isinstance(bits, (int, float)) else "n/a"
     print(f"Format     : {info['compat_profile']} / {info['codebook']} ({bits_s})")
-    print(f"Leaves     : {info['num_utq1_leaves']:,} UTQ1 leaves across {info['num_shards']} shard(s)")
+    wire_tag = str(info.get("wire_format") or "urtq1").upper()
+    print(f"Leaves     : {info['num_urtq1_leaves']:,} {wire_tag} leaves across {info['num_shards']} shard(s)")
     print(f"Rates (bpw): {info['rate_histogram_bpw']}")
     print(f"Prefill act: {info['activation_format_histogram']}")
     print(

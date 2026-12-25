@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""pqx-metal: Native Apple Silicon Metal & MLX backend for PQX v1.0 UTQ1."""
+"""pqx-metal: Native Apple Silicon Metal & MLX backend for PQX v1.0 URTQ1."""
 
-from .loader import LeafDescriptor, PqxCheckpoint, PqxValidationError, TensorEntry
+from .loader import (
+    URTQ1_MARKER_SUFFIXES,
+    URTQ1_QUANT_FORMATS,
+    LeafDescriptor,
+    PqxCheckpoint,
+    PqxValidationError,
+    TensorEntry,
+)
 from .reference import (
     CANONICAL_BOOK_1021_SHA256,
     UTQ1_MAGIC,
@@ -33,6 +40,8 @@ from .tokenization import (
 __all__ = [
     "CANONICAL_BOOK_1021_SHA256",
     "MUL1_CODEBOOK",
+    "URTQ1_MARKER_SUFFIXES",
+    "URTQ1_QUANT_FORMATS",
     "UTQ1_MAGIC",
     "UTQ1_RATES",
     "UTQ1_VALID_K2",

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""PQX v1.0 .safetensors checkpoint loader & fail-closed validator for UTQ1 + passthrough leaves.
+"""PQX v1.0 .safetensors checkpoint loader & fail-closed validator for URTQ1 + passthrough leaves.
 
 Supports:
   - Single-shard (model.safetensors) and sharded (model.safetensors.index.json) checkpoints.
@@ -9,8 +9,9 @@ Supports:
   - Bidirectional type-sensitive metadata parity between config.json and sidecar.
   - Physical shard contiguity, non-overlap, stray-shard rejection, zero-filled pad validation.
   - Fail-closed `must_understand` capability preflight AND physical-to-declared derivation (§3.2).
-  - Mandatory physical .utq1 magic bytes verification (0x31515455 = 55 54 51 31), UTQ1 §5.2.1
-    descriptor/rotation/codebook/scale-finiteness/stored_tensors checks.
+  - Mandatory physical .urtq1 (and legacy .utq1) magic bytes verification (0x31515455 = 55 54 51 31),
+    URTQ1 §5.2 descriptor/rotation/codebook/scale-finiteness/stored_tensors checks, with strict
+    per-checkpoint wire-token consistency (never mixing urtq1 and legacy utq1 in one checkpoint).
   - Direct zero-torch binary reading from safetensors shards (handling BF16, F16, F32, I16, I32).
 """
 
@@ -41,8 +42,17 @@ from .ring import (
 MAX_SIDECAR_BYTES = 256 * 1024 * 1024
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 
+URTQ1_WIRE_PROFILES: Dict[str, Tuple[str, str]] = {
+    "urtq1": ("urtq1_cubic", ".urtq1"),
+    "utq1": ("utq1_cubic", ".utq1"),
+}
+URTQ1_QUANT_FORMATS = frozenset(URTQ1_WIRE_PROFILES.keys())
+URTQ1_CODEBOOK_TO_FORMAT: Dict[str, str] = {cb: fmt for fmt, (cb, _) in URTQ1_WIRE_PROFILES.items()}
+URTQ1_MARKER_SUFFIXES: Tuple[str, ...] = tuple(sfx for _, sfx in URTQ1_WIRE_PROFILES.values())
+
 SUPPORTED_MUST_UNDERSTAND = frozenset(
     {
+        "urtq1",
         "utq1",
         "custom_rotation",
         "bf16_scales",
@@ -55,6 +65,7 @@ SUPPORTED_MUST_UNDERSTAND = frozenset(
 )
 
 ALLOWED_ACTIVATION_FORMATS = frozenset({"bf16", "fp16", "fp8_e4m3", "int8", "nvfp4", "iu4"})
+ALLOWED_ACTIVATION_BITS = frozenset({4, 8, 16})
 
 TORCH_TO_WIRE_DTYPE = {
     "torch.int8": "I8",
@@ -138,7 +149,7 @@ class TensorEntry:
 @dataclass(frozen=True)
 class LeafDescriptor:
     name: str
-    quant_format: str  # "utq1" | "passthrough" | "fp16" | "bf16"
+    quant_format: str  # "urtq1" | "utq1" | "passthrough" | "fp16" | "bf16"
     bits_per_weight: Optional[float]
     k2: Optional[int]
     in_features: Optional[int]
@@ -146,6 +157,11 @@ class LeafDescriptor:
     scale_dtype: Optional[str]  # "F16" | "BF16" | None
     tensors: Dict[str, TensorEntry]  # suffix (e.g. ".ext.trellis", ".su", ".weight") -> TensorEntry
     activation_format: Optional[str] = None  # optional per-leaf activation format (Metal executes A16)
+    activation_bits: Optional[int] = None  # optional per-leaf activation bits (Metal executes A16)
+
+    @property
+    def is_urtq1(self) -> bool:
+        return self.quant_format in URTQ1_QUANT_FORMATS
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -415,10 +431,15 @@ class PqxCheckpoint:
         ):
             raise PqxValidationError(f"Invalid or missing required summary field bits={bits_val!r}")
         cb_summary = qc.get("codebook")
-        if not isinstance(cb_summary, str) or cb_summary != "utq1_cubic":
+        if not isinstance(cb_summary, str) or cb_summary not in URTQ1_CODEBOOK_TO_FORMAT:
             raise PqxValidationError(
-                f"Invalid or missing required summary field codebook={cb_summary!r} (expected 'utq1_cubic')"
+                f"Invalid or missing required summary field codebook={cb_summary!r} "
+                f"(expected 'urtq1_cubic' or legacy 'utq1_cubic')"
             )
+        self.wire_format: str = URTQ1_CODEBOOK_TO_FORMAT[cb_summary]
+        self.wire_codebook: str = cb_summary
+        self.wire_marker_suffix: str = URTQ1_WIRE_PROFILES[self.wire_format][1]
+
         must = qc.get("must_understand")
         if (
             not isinstance(must, list)
@@ -429,6 +450,11 @@ class PqxCheckpoint:
         unsupported = [tok for tok in must if tok not in SUPPORTED_MUST_UNDERSTAND]
         if unsupported:
             raise PqxValidationError(f"Fail-closed: unsupported must_understand tokens {unsupported}")
+        mixed_wire = sorted((set(must) & URTQ1_QUANT_FORMATS) - {self.wire_format})
+        if mixed_wire:
+            raise PqxValidationError(
+                f"Fail-closed: checkpoint codebook {cb_summary!r} cannot mix must_understand wire tokens {mixed_wire}"
+            )
 
         # Bidirectional type-sensitive parity between config.json["quantization_config"] and sidecar.
         summary = self.config.get("quantization_config")
@@ -766,52 +792,63 @@ class PqxCheckpoint:
             self._validate_stored_tensors(leaf_name, meta, sfx_map)
             qfmt = meta.get("quant_format") or "passthrough"
 
-            if qfmt == "utq1":
+            if qfmt in URTQ1_QUANT_FORMATS:
+                tag = qfmt.upper()
+                if qfmt != self.wire_format:
+                    raise PqxValidationError(
+                        f"Leaf {leaf_name!r} quant_format={qfmt!r} does not match checkpoint wire format "
+                        f"{self.wire_format!r} (codebook={self.wire_codebook!r})"
+                    )
+                marker_sfx = self.wire_marker_suffix
+                other_markers = tuple(s for s in URTQ1_MARKER_SUFFIXES if s != marker_sfx)
+                allowed_suffixes = frozenset({".ext.trellis", marker_sfx, ".su", ".sv", ".bias"})
+
                 for bad_field in UTQ1_FORBIDDEN_META_FIELDS:
                     if bad_field in meta:
                         raise PqxValidationError(
-                            f"UTQ1 leaf {leaf_name!r} contains forbidden legacy metadata field {bad_field!r}"
+                            f"{tag} leaf {leaf_name!r} contains forbidden legacy metadata field {bad_field!r}"
                         )
-                for bad_sfx in UTQ1_FORBIDDEN_SUFFIXES:
+                for bad_sfx in UTQ1_FORBIDDEN_SUFFIXES + other_markers:
                     if bad_sfx in sfx_map:
-                        raise PqxValidationError(f"UTQ1 leaf {leaf_name!r} has forbidden legacy suffix {bad_sfx!r}")
-                unknown_sfx = set(sfx_map.keys()) - UTQ1_ALLOWED_SUFFIXES
+                        raise PqxValidationError(f"{tag} leaf {leaf_name!r} has forbidden legacy suffix {bad_sfx!r}")
+                unknown_sfx = set(sfx_map.keys()) - allowed_suffixes
                 if unknown_sfx:
                     raise PqxValidationError(
-                        f"UTQ1 leaf {leaf_name!r} has unsupported suffix(es): {sorted(unknown_sfx)}"
+                        f"{tag} leaf {leaf_name!r} has unsupported suffix(es): {sorted(unknown_sfx)}"
                     )
-                for req in (".ext.trellis", ".utq1", ".su", ".sv"):
+                for req in (".ext.trellis", marker_sfx, ".su", ".sv"):
                     if req not in sfx_map:
-                        raise PqxValidationError(f"UTQ1 leaf {leaf_name!r} missing required tensor {req!r}")
+                        raise PqxValidationError(f"{tag} leaf {leaf_name!r} missing required tensor {req!r}")
 
-                # §5.2.1 codebook validation (required explicitly in effective leaf descriptor)
-                if "codebook" not in meta or meta["codebook"] != "utq1_cubic":
+                # §5.2 codebook validation (required explicitly in effective leaf descriptor)
+                if "codebook" not in meta or meta["codebook"] != self.wire_codebook:
                     raise PqxValidationError(
-                        f"UTQ1 leaf {leaf_name!r} missing or invalid codebook={meta.get('codebook')!r} (expected 'utq1_cubic')"
+                        f"{tag} leaf {leaf_name!r} missing or invalid codebook={meta.get('codebook')!r} "
+                        f"(expected {self.wire_codebook!r})"
                     )
 
                 tr_e = sfx_map[".ext.trellis"]
-                mk_e = sfx_map[".utq1"]
+                mk_e = sfx_map[marker_sfx]
                 su_e = sfx_map[".su"]
                 sv_e = sfx_map[".sv"]
 
                 if mk_e.dtype != "I32" or mk_e.shape != () or mk_e.n_bytes != 4:
-                    raise PqxValidationError(f"UTQ1 marker {mk_e.key!r} must be scalar I32 (4 bytes)")
+                    raise PqxValidationError(f"{tag} marker {mk_e.key!r} must be scalar I32 (4 bytes)")
                 magic_val = struct.unpack("<I", self._read_raw_bytes(mk_e))[0]
                 if magic_val != UTQ1_MAGIC:
                     raise PqxValidationError(
-                        f"UTQ1 marker mismatch on {mk_e.key!r}: got 0x{magic_val:08X}, expected 0x{UTQ1_MAGIC:08X}"
+                        f"{tag} marker mismatch on {mk_e.key!r}: got 0x{magic_val:08X}, expected 0x{UTQ1_MAGIC:08X}"
                     )
 
                 if tr_e.dtype != "I16" or len(tr_e.shape) != 3:
-                    raise PqxValidationError(f"UTQ1 trellis {tr_e.key!r} must be 3D I16, got {tr_e.dtype} {tr_e.shape}")
+                    raise PqxValidationError(f"{tag} trellis {tr_e.key!r} must be 3D I16, got {tr_e.dtype} {tr_e.shape}")
                 tiles_k, tiles_n, tile_words = tr_e.shape
                 if tiles_k <= 0 or tiles_n <= 0 or tile_words % 8 != 0 or (tile_words // 8) not in UTQ1_VALID_K2:
-                    raise PqxValidationError(f"Invalid UTQ1 trellis shape {tr_e.shape} on {leaf_name!r}")
+                    raise PqxValidationError(f"Invalid {tag} trellis shape {tr_e.shape} on {leaf_name!r}")
                 k2 = tile_words // 8
                 bpw = k2 / 2.0
                 if "bits_per_weight" not in meta:
-                    raise PqxValidationError(f"UTQ1 leaf {leaf_name!r} missing required bits_per_weight")
+                    raise PqxValidationError(f"{tag} leaf {leaf_name!r} missing required bits_per_weight")
                 mb = meta["bits_per_weight"]
                 if isinstance(mb, bool) or not isinstance(mb, (int, float)) or float(mb) != bpw:
                     raise PqxValidationError(
@@ -843,10 +880,10 @@ class PqxCheckpoint:
                     )
                 if su_e.dtype not in ("F16", "BF16") or sv_e.dtype != su_e.dtype:
                     raise PqxValidationError(
-                        f"UTQ1 scales on {leaf_name!r} must share dtype F16 or BF16; got su={su_e.dtype}, sv={sv_e.dtype}"
+                        f"{tag} scales on {leaf_name!r} must share dtype F16 or BF16; got su={su_e.dtype}, sv={sv_e.dtype}"
                     )
 
-                # §5.2.1 rotation descriptor validation
+                # §5.2 rotation descriptor validation
                 expected_rot_scale = "fp16" if su_e.dtype == "F16" else "bf16"
                 rot = meta.get("rotation")
                 expected_rot = {
@@ -857,16 +894,16 @@ class PqxCheckpoint:
                 }
                 if not isinstance(rot, dict) or not _json_equal_strict(rot, expected_rot):
                     raise PqxValidationError(
-                        f"UTQ1 leaf {leaf_name!r} rotation mismatch: got {rot!r}, expected {expected_rot!r}"
+                        f"{tag} leaf {leaf_name!r} rotation mismatch: got {rot!r}, expected {expected_rot!r}"
                     )
 
-                # §5.2.1 scale finiteness validation (no NaN/Inf in su or sv)
+                # §5.2 scale finiteness validation (no NaN/Inf in su or sv)
                 su_raw = np.frombuffer(self._read_raw_bytes(su_e), dtype="<u2")
                 sv_raw = np.frombuffer(self._read_raw_bytes(sv_e), dtype="<u2")
                 su_f32 = bf16_u16_to_f32(su_raw) if su_e.dtype == "BF16" else f16_u16_to_f32(su_raw)
                 sv_f32 = bf16_u16_to_f32(sv_raw) if sv_e.dtype == "BF16" else f16_u16_to_f32(sv_raw)
                 if not (np.all(np.isfinite(su_f32)) and np.all(np.isfinite(sv_f32))):
-                    raise PqxValidationError(f"UTQ1 leaf {leaf_name!r} contains non-finite (NaN/Inf) su/sv scales")
+                    raise PqxValidationError(f"{tag} leaf {leaf_name!r} contains non-finite (NaN/Inf) su/sv scales")
 
                 if ".bias" in sfx_map:
                     b_e = sfx_map[".bias"]
@@ -877,12 +914,18 @@ class PqxCheckpoint:
                 if act_fmt is not None:
                     if not isinstance(act_fmt, str) or act_fmt not in ALLOWED_ACTIVATION_FORMATS:
                         raise PqxValidationError(
-                            f"Unsupported activation_format={act_fmt!r} on UTQ1 leaf {leaf_name!r}"
+                            f"Unsupported activation_format={act_fmt!r} on {tag} leaf {leaf_name!r}"
+                        )
+                act_bits = meta.get("activation_bits")
+                if act_bits is not None:
+                    if not _is_non_bool_int(act_bits) or act_bits not in ALLOWED_ACTIVATION_BITS:
+                        raise PqxValidationError(
+                            f"Unsupported activation_bits={act_bits!r} on {tag} leaf {leaf_name!r}"
                         )
 
                 leaves[leaf_name] = LeafDescriptor(
                     name=leaf_name,
-                    quant_format="utq1",
+                    quant_format=qfmt,
                     bits_per_weight=bpw,
                     k2=k2,
                     in_features=in_f,
@@ -890,6 +933,7 @@ class PqxCheckpoint:
                     scale_dtype=su_e.dtype,
                     tensors=sfx_map,
                     activation_format=act_fmt,
+                    activation_bits=act_bits,
                 )
             elif qfmt in ("passthrough", "fp16", "bf16"):
                 leaves[leaf_name] = LeafDescriptor(
@@ -916,8 +960,8 @@ class PqxCheckpoint:
         expert_gu_k2: Dict[Tuple[str, int], Dict[str, int]] = {}
 
         for lf in self.leaves.values():
-            if lf.quant_format == "utq1":
-                required.add("utq1")
+            if lf.quant_format in URTQ1_QUANT_FORMATS:
+                required.add(lf.quant_format)
                 required.add("custom_rotation")
                 if lf.scale_dtype == "BF16":
                     required.add("bf16_scales")
@@ -938,7 +982,8 @@ class PqxCheckpoint:
 
         declared = set(self.quant_config.get("must_understand", []))
         needs_act_prec = any(
-            lf.quant_format == "utq1" and lf.activation_format not in (None, "bf16", "fp16")
+            lf.quant_format in URTQ1_QUANT_FORMATS
+            and (lf.activation_format not in (None, "bf16", "fp16") or lf.activation_bits in (4, 8))
             for lf in self.leaves.values()
         )
         if needs_act_prec and not (declared & {"per_leaf_activation_precision_v2", "per_leaf_activation_precision"}):
@@ -951,17 +996,20 @@ class PqxCheckpoint:
             )
 
     def summary(self) -> Dict[str, Any]:
-        utq_leaves = [lf for lf in self.leaves.values() if lf.quant_format == "utq1"]
-        pass_leaves = [lf for lf in self.leaves.values() if lf.quant_format != "utq1"]
+        utq_leaves = [lf for lf in self.leaves.values() if lf.quant_format in URTQ1_QUANT_FORMATS]
+        pass_leaves = [lf for lf in self.leaves.values() if lf.quant_format not in URTQ1_QUANT_FORMATS]
         rates = sorted({lf.bits_per_weight for lf in utq_leaves if lf.bits_per_weight is not None})
         scale_dtypes = sorted({lf.scale_dtype for lf in utq_leaves if lf.scale_dtype is not None})
         act_formats = sorted({lf.activation_format for lf in utq_leaves if lf.activation_format is not None})
         out: Dict[str, Any] = {
             "model_dir": str(self.model_dir),
             "model_type": self.config.get("model_type"),
+            "wire_format": self.wire_format,
             "num_leaves": len(self.leaves),
+            "num_urtq1_leaves": len(utq_leaves),
             "num_utq1_leaves": len(utq_leaves),
             "num_passthrough_leaves": len(pass_leaves),
+            "urtq1_rates_bpw": rates,
             "utq1_rates_bpw": rates,
             "scale_dtypes": scale_dtypes,
             "activation_formats": act_formats,
@@ -986,8 +1034,8 @@ class PqxCheckpoint:
 
     def load_utq1_leaf_numpy(self, leaf_name: str) -> Dict[str, Any]:
         lf = self.leaves[leaf_name]
-        if lf.quant_format != "utq1":
-            raise PqxValidationError(f"Leaf {leaf_name!r} is not UTQ1 (format={lf.quant_format!r})")
+        if lf.quant_format not in URTQ1_QUANT_FORMATS:
+            raise PqxValidationError(f"Leaf {leaf_name!r} is not URTQ1/UTQ1 (format={lf.quant_format!r})")
         trellis, _ = self.load_tensor_numpy(lf.tensors[".ext.trellis"].key)
         su, su_dt = self.load_tensor_numpy(lf.tensors[".su"].key)
         sv, sv_dt = self.load_tensor_numpy(lf.tensors[".sv"].key)
@@ -1029,8 +1077,8 @@ class PqxCheckpoint:
         from .mlx_backend import Utq1Linear
 
         lf = self.leaves[leaf_name]
-        if lf.quant_format != "utq1":
-            raise PqxValidationError(f"Leaf {leaf_name!r} is not UTQ1")
+        if lf.quant_format not in URTQ1_QUANT_FORMATS:
+            raise PqxValidationError(f"Leaf {leaf_name!r} is not URTQ1/UTQ1")
         trellis = self.load_tensor_mlx(lf.tensors[".ext.trellis"].key)
         su = self.load_tensor_mlx(lf.tensors[".su"].key)
         sv = self.load_tensor_mlx(lf.tensors[".sv"].key)
@@ -1073,8 +1121,8 @@ class PqxCheckpoint:
                 if lname not in self.leaves:
                     raise PqxValidationError(f"Missing MoE expert leaf {lname!r}")
                 lf = self.leaves[lname]
-                if lf.quant_format != "utq1" or lf.k2 is None or lf.in_features is None or lf.out_features is None:
-                    raise PqxValidationError(f"MoE expert leaf {lname!r} must be UTQ1, got {lf.quant_format!r}")
+                if lf.quant_format not in URTQ1_QUANT_FORMATS or lf.k2 is None or lf.in_features is None or lf.out_features is None:
+                    raise PqxValidationError(f"MoE expert leaf {lname!r} must be URTQ1/UTQ1, got {lf.quant_format!r}")
                 if ".bias" in lf.tensors:
                     raise PqxValidationError(f"MoE expert leaf {lname!r} has unsupported bias tensor")
                 kp, np_dim = lf.in_features, lf.out_features
