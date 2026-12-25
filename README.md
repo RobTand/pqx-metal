@@ -1,6 +1,6 @@
 # `pqx-metal`
 
-Native Apple Silicon (**M1 / M2 / M3 / M4 / M5**) Unified Memory (UMA) Metal and MLX runtime, CLI, and OpenAI-compatible HTTP server for **PQX v1.0 URTQ** (wire token `utq1`) unrotated cubic trellis checkpoints across all **12 normative bitrates** (`2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 8.0` bpw) — including **Qwen4-35B-A3B** (hybrid GatedDeltaNet + QSA + `mul1_ring` PLE + MoE) and **Qwen3**.
+Native Apple Silicon (**M1 / M2 / M3 / M4 / M5**) Unified Memory (UMA) Metal and MLX runtime, CLI, and OpenAI-compatible HTTP server for **PQX v1.0 URTQ** (wire token `urtq1`, with backward compatibility for legacy `utq1`) unrotated cubic trellis checkpoints across all **12 normative bitrates** (`2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 8.0` bpw) — including **Qwen4-35B-A3B** (hybrid GatedDeltaNet + QSA + `mul1_ring` PLE + MoE) and **Qwen3**.
 
 ## Install
 
@@ -86,7 +86,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | Canonical 65,536-state codeword sweep & 12/12 rates (`2.0..8.0` bpw) | **100% PASS** | 0-bit mismatch on 65,536-state sweep and H16 epilogue edge cases; all 12/12 rates pass across MLX, MPP, and C ABI |
 | Adversarial FP32 subnormal suite (8 dense + 4 MoE, strict elementwise) | **100% PASS** | `0.00e+00` relative error across mixed-magnitude cancellation, exact `2^-149` rounding, split-K, and MoE subnormal routing |
 | Qwen4-MoE PyTorch golden parity (GDN + `mul1_ring` PLE + HC + sparse QSA + MoE) | **cos = 0.999988** | `top1 = 14/14`, `max_diff = 0.00006` across full prefill and incremental cached decode |
-| `Qwen4-35B-A3B-URTQ` (`2.69bit-16GB-vram`) load & UMA footprint | **2.7-3.4 s / 13.8 GB peak** | `30,971` UTQ1 leaves (`13.29 GB` active, `2.26 GB` active decode weights) + `10.56 GB` `mmap` PLE (`0 B` GPU residency); fits 24 GB+ Macs |
+| `Qwen4-35B-A3B-URTQ` (`2.69bit-16GB-vram`) load & UMA footprint | **2.7-3.4 s / 13.8 GB peak** | `30,971` URTQ1 leaves (`13.29 GB` active, `2.26 GB` active decode weights) + `10.56 GB` `mmap` PLE (`0 B` GPU residency); fits 24 GB+ Macs |
 | `Qwen4-35B-A3B-URTQ` (`2.69bit-16GB-vram`) decode (`M=1`, 64 tokens) | **39.1-42.2 tok/s** | `88.1-95.1 GB/s` active UMA (`37.9 tok/s` post-1024-token prefill); verified via CLI and `pqx-metal serve` OpenAI SSE/JSON |
 | `Qwen4-35B-A3B-URTQ` (`2.69bit-16GB-vram`) warm prefill (`M=128 / 512 / 1024`) | **291.3 / 491.5 / 544.8 tok/s** | `439 ms / 1,042 ms / 1,880 ms` (`14.0-15.1 GB` peak MLX UMA) |
 | `Qwen3-4B-4bit-URTQ` decode (`M=1`, 64 tokens) | **48.7-60.0 tok/s** | Zero overhead on FP16 leaves (`subnorm_guard=False`); 2.79x vs FP16 |

@@ -59,8 +59,11 @@ def _add_utq1_leaf(
     k_in: int,
     k2: int = 6,
     act_fmt: str | None = None,
+    wire_format: str = "urtq1",
 ) -> None:
     assert n_out % 16 == 0 and k_in % 16 == 0
+    codebook = "urtq1_cubic" if wire_format == "urtq1" else "utq1_cubic"
+    marker_sfx = ".urtq1" if wire_format == "urtq1" else ".utq1"
     words_per_tile = 8 * k2
     trellis = rng.integers(-32768, 32768, size=(k_in // 16, n_out // 16, words_per_tile), dtype=np.int16)
     su = rng.uniform(0.02, 0.08, size=(k_in,)).astype(np.float16)
@@ -69,10 +72,10 @@ def _add_utq1_leaf(
     entries.append((f"{prefix}.ext.trellis", trellis.tobytes(), "I16", list(trellis.shape)))
     entries.append((f"{prefix}.su", su.tobytes(), "F16", list(su.shape)))
     entries.append((f"{prefix}.sv", sv.tobytes(), "F16", list(sv.shape)))
-    entries.append((f"{prefix}.utq1", magic_bytes, "I32", []))
+    entries.append((f"{prefix}{marker_sfx}", magic_bytes, "I32", []))
     meta: Dict[str, object] = {
-        "quant_format": "utq1",
-        "codebook": "utq1_cubic",
+        "quant_format": wire_format,
+        "codebook": codebook,
         "bits_per_weight": k2 / 2.0,
         "rotation": {"kind": "none", "block_size": 0, "sides": "none", "scale_dtype": "fp16"},
     }
@@ -87,6 +90,7 @@ def _build_synthetic_qwen4_checkpoint(
     indexer_budget: int = 32,
     indexer_compress_ratio: int = 4,
     seed: int = 42,
+    wire_format: str = "urtq1",
 ) -> Path:
     """Create a complete valid tiny 4-layer Qwen4-MoE PQX v1.0 checkpoint on disk."""
     dst.mkdir(parents=True, exist_ok=True)
@@ -155,9 +159,9 @@ def _build_synthetic_qwen4_checkpoint(
             ap = f"{lp}.linear_attn"
             qkv_dim = 2 * lin_k_heads * lin_head_dim + lin_v_heads * lin_head_dim  # 128
             v_dim = lin_v_heads * lin_head_dim  # 64
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.in_proj_qkv", qkv_dim, H, k2=6, act_fmt="fp8_e4m3")
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.in_proj_z", v_dim, H, k2=6, act_fmt="fp8_e4m3")
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.out_proj", H, v_dim, k2=6, act_fmt="bf16")
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.in_proj_qkv", qkv_dim, H, k2=6, act_fmt="fp8_e4m3", wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.in_proj_z", v_dim, H, k2=6, act_fmt="fp8_e4m3", wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.out_proj", H, v_dim, k2=6, act_fmt="bf16", wire_format=wire_format)
             _add_bf16(entries, f"{ap}.in_proj_b.weight", rng.normal(0, 0.05, size=(lin_v_heads, H)).astype(np.float32))
             _add_bf16(entries, f"{ap}.in_proj_a.weight", rng.normal(0, 0.05, size=(lin_v_heads, H)).astype(np.float32))
             _add_bf16(entries, f"{ap}.conv1d.weight", rng.normal(0, 0.05, size=(qkv_dim, 1, conv_k)).astype(np.float32))
@@ -167,10 +171,10 @@ def _build_synthetic_qwen4_checkpoint(
             _add_bf16(entries, f"{ap}.norm.weight", np.ones((lin_head_dim,), dtype=np.float32))
         else:
             ap = f"{lp}.self_attn"
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.q_proj", n_heads * head_dim * 2, H, k2=8, act_fmt="fp8_e4m3")
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.k_proj", n_kv_heads * head_dim, H, k2=8, act_fmt="int8")
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.v_proj", n_kv_heads * head_dim, H, k2=8, act_fmt="bf16")
-            _add_utq1_leaf(entries, leaves, rng, f"{ap}.o_proj", H, n_heads * head_dim, k2=8, act_fmt="bf16")
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.q_proj", n_heads * head_dim * 2, H, k2=8, act_fmt="fp8_e4m3", wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.k_proj", n_kv_heads * head_dim, H, k2=8, act_fmt="int8", wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.v_proj", n_kv_heads * head_dim, H, k2=8, act_fmt="bf16", wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{ap}.o_proj", H, n_heads * head_dim, k2=8, act_fmt="bf16", wire_format=wire_format)
             _add_bf16(entries, f"{ap}.q_norm.weight", np.zeros((head_dim,), dtype=np.float32))
             _add_bf16(entries, f"{ap}.k_norm.weight", np.zeros((head_dim,), dtype=np.float32))
             _add_bf16(
@@ -185,16 +189,16 @@ def _build_synthetic_qwen4_checkpoint(
         mp_mlp = f"{lp}.mlp"
         _add_bf16(entries, f"{mp_mlp}.gate.weight", rng.normal(0, 0.05, size=(num_experts, H)).astype(np.float32))
         _add_bf16(entries, f"{mp_mlp}.shared_expert_gate.weight", rng.normal(0, 0.05, size=(1, H)).astype(np.float32))
-        _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.shared_expert.gate_proj", shared_inter, H, k2=6)
-        _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.shared_expert.up_proj", shared_inter, H, k2=6)
-        _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.shared_expert.down_proj", H, shared_inter, k2=6)
+        _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.shared_expert.gate_proj", shared_inter, H, k2=6, wire_format=wire_format)
+        _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.shared_expert.up_proj", shared_inter, H, k2=6, wire_format=wire_format)
+        _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.shared_expert.down_proj", H, shared_inter, k2=6, wire_format=wire_format)
         for e in range(num_experts):
             k2_e = 4 if (e % 2 == 0) else 5  # Mixed bit-rates inside the same MoE layer!
-            _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.experts.{e}.gate_proj", moe_inter, H, k2=k2_e)
-            _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.experts.{e}.up_proj", moe_inter, H, k2=k2_e)
-            _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.experts.{e}.down_proj", H, moe_inter, k2=k2_e)
+            _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.experts.{e}.gate_proj", moe_inter, H, k2=k2_e, wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.experts.{e}.up_proj", moe_inter, H, k2=k2_e, wire_format=wire_format)
+            _add_utq1_leaf(entries, leaves, rng, f"{mp_mlp}.experts.{e}.down_proj", H, moe_inter, k2=k2_e, wire_format=wire_format)
 
-    _add_utq1_leaf(entries, leaves, rng, "lm_head", vocab, H, k2=8)
+    _add_utq1_leaf(entries, leaves, rng, "lm_head", vocab, H, k2=8, wire_format=wire_format)
     # Include dummy optional vision & MTP tensors to verify clean text-only skipping.
     _add_bf16(entries, "model.visual.dummy.weight", np.zeros((4, 4), dtype=np.float32))
     _add_bf16(entries, "mtp.dummy.weight", np.zeros((4, 4), dtype=np.float32))
@@ -243,13 +247,13 @@ def _build_synthetic_qwen4_checkpoint(
         "quant_method": "pqx",
         "format_version": "1.0",
         "compat_profile": "pqx-1.0",
-        "codebook": "utq1_cubic",
+        "codebook": "urtq1_cubic" if wire_format == "urtq1" else "utq1_cubic",
         "bits": 2.69,
         "must_understand": [
             "custom_rotation",
             "per_expert_mixed_k",
             "per_leaf_activation_precision_v2",
-            "utq1",
+            wire_format,
         ],
     }
     config = {
@@ -401,7 +405,23 @@ def test_gdn_metal_kernel_128_matches_reference():
     np.testing.assert_allclose(np.asarray(st), np.asarray(state_m), rtol=1e-5, atol=1e-6)
 
 
-def test_qwen4_mlx_prefill_vs_cached_decode_and_qsa_sparse(tmp_path: Path):
+@pytest.mark.parametrize("wire_format", ["urtq1", "utq1"])
+def test_qwen4_inspect_cpu_urtq1_and_legacy_utq1(tmp_path: Path, wire_format: str):
+    """CPU-only fail-closed inspect on synthetic Qwen4-MoE checkpoints for both urtq1 and legacy utq1."""
+    from pqx_metal.cli import inspect_checkpoint
+
+    ckpt_dir = _build_synthetic_qwen4_checkpoint(tmp_path / f"ins_{wire_format}", wire_format=wire_format)
+    info = inspect_checkpoint(ckpt_dir)
+    assert info["model_type"] == "qwen4_moe"
+    assert info["wire_format"] == wire_format
+    assert info["codebook"] == ("urtq1_cubic" if wire_format == "urtq1" else "utq1_cubic")
+    assert info["num_urtq1_leaves"] > 0
+    assert info["ple_sidecar"] is not None
+    assert info["ple_sidecar"]["k"] == 4
+
+
+@pytest.mark.parametrize("wire_format", ["urtq1", "utq1"])
+def test_qwen4_mlx_prefill_vs_cached_decode_and_qsa_sparse(tmp_path: Path, wire_format: str):
     """Full 4-layer Qwen4Utq1Model: prefill vs cached decode parity across GDN, PLE, QSA (>budget), and MoE."""
     mx = pytest.importorskip("mlx.core")
     if not mx.metal.is_available():
@@ -411,9 +431,15 @@ def test_qwen4_mlx_prefill_vs_cached_decode_and_qsa_sparse(tmp_path: Path):
     from pqx_metal.tokenization import load_tokenizer
 
     # Set indexer_budget=8 (block_topk=2 blocks of 4) so 14-token sequence exercises sparse QSA!
-    ckpt_dir = _build_synthetic_qwen4_checkpoint(tmp_path / "tiny_qwen4", indexer_budget=8, indexer_compress_ratio=4)
+    ckpt_dir = _build_synthetic_qwen4_checkpoint(
+        tmp_path / f"tiny_qwen4_{wire_format}",
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        wire_format=wire_format,
+    )
     info = inspect_checkpoint(ckpt_dir)
     assert info["model_type"] == "qwen4_moe"
+    assert info["wire_format"] == wire_format
     assert info["ple_sidecar"] is not None
     assert info["ple_sidecar"]["k"] == 4
 

@@ -20,7 +20,12 @@ except ImportError as exc:  # pragma: no cover - CPU-only hosts
         "pqx_metal.qwen4_mlx requires Apple Silicon MLX. Install with: pip install 'pqx-metal[mlx]'"
     ) from exc
 
-from .loader import PqxCheckpoint, PqxValidationError
+from .loader import (
+    URTQ1_MARKER_SUFFIXES,
+    URTQ1_QUANT_FORMATS,
+    PqxCheckpoint,
+    PqxValidationError,
+)
 from .mlx_backend import ACT_SILU, Utq1Linear, Utq1MoE
 from .ring import PleRingTable
 from .tokenization import PqxTokenizer, load_tokenizer
@@ -69,7 +74,7 @@ def _consume_linear_or_dense_mlx(
     consumed: Set[str],
 ) -> nn.Module:
     leaf = ckpt.leaves.get(prefix)
-    if leaf is not None and leaf.quant_format == "utq1":
+    if leaf is not None and leaf.quant_format in URTQ1_QUANT_FORMATS:
         for te in leaf.tensors.values():
             consumed.add(te.key)
         return ckpt.load_utq1_linear_mlx(prefix, prefill_mode=prefill_mode)
@@ -1278,7 +1283,7 @@ class Qwen4Utq1Model(nn.Module):
         dense_bytes = 0
         moe_bytes = 0
         for k, t in self.ckpt.tensors.items():
-            if k not in consumed or k.endswith(".utq1"):
+            if k not in consumed or k.endswith(URTQ1_MARKER_SUFFIXES):
                 continue
             if k == embed_key:
                 embed_bytes += t.n_bytes
